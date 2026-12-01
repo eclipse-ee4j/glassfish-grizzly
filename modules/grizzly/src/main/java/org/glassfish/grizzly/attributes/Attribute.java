@@ -24,14 +24,10 @@ import java.util.function.Supplier;
  * {@link AttributeHolder} has two advantage comparing to Map storage: 1) <tt>Attribute</tt> value is typed, and could
  * be checked at compile time. 2) Access to <tt>Attribute</tt> value, if used with {@link IndexedAttributeHolder}, could
  * be as fast as access to array.
- * 
+ *
  * @param <T>
  */
 public final class Attribute<T> {
-    /**
-     * AttributeBuilder, which was used to create this attribute
-     */
-    private final AttributeBuilder builder;
     /**
      * Attribute name
      */
@@ -50,12 +46,11 @@ public final class Attribute<T> {
         return "Attribute[" + name + ':' + attributeIndex + ']';
     }
 
-    protected Attribute(final AttributeBuilder builder, final String name, final int index, final T defaultValue) {
-        this(builder, name, index, defaultValue == null ? null : () -> defaultValue);
+    protected Attribute(final String name, final int index, final T defaultValue) {
+        this(name, index, defaultValue == null ? null : () -> defaultValue);
     }
 
-    protected Attribute(final AttributeBuilder builder, final String name, final int index, final Supplier<T> initializer) {
-        this.builder = builder;
+    protected Attribute(final String name, final int index, final Supplier<T> initializer) {
         this.name = name;
         this.attributeIndex = index;
         this.initializer = initializer;
@@ -144,7 +139,6 @@ public final class Attribute<T> {
     @SuppressWarnings("unchecked")
     public T remove(final AttributeHolder attributeHolder) {
         final IndexedAttributeAccessor indexedAccessor = attributeHolder.getIndexedAttributeAccessor();
-
         return indexedAccessor != null ? (T) indexedAccessor.removeAttribute(attributeIndex) : (T) attributeHolder.removeAttribute(name);
     }
 
@@ -154,12 +148,8 @@ public final class Attribute<T> {
      * @param storage {@link AttributeStorage}.
      */
     public T remove(final AttributeStorage storage) {
-        final AttributeHolder holder = storage.getAttributes();
-        if (holder != null) {
-            return remove(holder);
-        }
-
-        return null;
+        final AttributeHolder holder = storage == null ? null : storage.getAttributes();
+        return holder == null ? null : remove(holder);
     }
 
     /**
