@@ -21,7 +21,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-
 import java.util.function.Supplier;
 
 /**
@@ -51,7 +50,7 @@ public class DefaultAttributeBuilder implements AttributeBuilder {
     public synchronized <T> Attribute<T> createAttribute(final String name, final T defaultValue) {
         Attribute<T> attribute = name2Attribute.get(name);
         if (attribute == null) {
-            attribute = new Attribute<>(this, name, attributes.size(), defaultValue);
+            attribute = new Attribute<>(name, attributes.size(), defaultValue);
             attributes.add(attribute);
             name2Attribute.put(name, attribute);
         }
@@ -67,7 +66,7 @@ public class DefaultAttributeBuilder implements AttributeBuilder {
     public synchronized <T> Attribute<T> createAttribute(final String name, final Supplier<T> initializer) {
         Attribute<T> attribute = name2Attribute.get(name);
         if (attribute == null) {
-            attribute = new Attribute<>(this, name, attributes.size(), initializer);
+            attribute = new Attribute<>(name, attributes.size(), initializer);
             attributes.add(attribute);
             name2Attribute.put(name, attribute);
         }
