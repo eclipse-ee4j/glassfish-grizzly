@@ -73,6 +73,13 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
     private final Attribute<Request> httpRequestInProgress;
 
     /**
+     * Attribute, which holds the {@link HttpContext} of the last HTTP request dispatched on the connection. The codec
+     * creates a new {@link HttpContext} for each HTTP request, so this tells whether the request of a message has already
+     * been dispatched, even after it completed and {@link #httpRequestInProgress} was removed.
+     */
+    private final Attribute<HttpContext> httpRequestDispatched;
+
+    /**
      * Delay queue to control suspended request/response processing timeouts
      */
     private final DelayedExecutor.DelayQueue<Response.SuspendTimeout> suspendedResponseQueue;
@@ -120,6 +127,7 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
         this.config = config;
         suspendedResponseQueue = Response.createDelayQueue(delayedExecutor);
         httpRequestInProgress = Grizzly.DEFAULT_ATTRIBUTE_BUILDER.createAttribute("HttpServerFilter.Request");
+        httpRequestDispatched = Grizzly.DEFAULT_ATTRIBUTE_BUILDER.createAttribute("HttpServerFilter.DispatchedContext");
     }
 
     @SuppressWarnings({ "UnusedDeclaration" })
@@ -153,9 +161,20 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
             // Otherwise cast message to a HttpContent
             final HttpContent httpContent = (HttpContent) message;
             final HttpContext context = httpContent.getHttpHeader().getProcessingState().getHttpContext();
+            if (context == null) {
+                // The request packet of this message has already been recycled: late data of a completed request (see below)
+                return dropLateContent(ctx, connection, httpContent);
+            }
             Request handlerRequest = httpRequestInProgress.get(context);
 
             if (handlerRequest == null) {
+                if (httpRequestDispatched.get(context) == context) {
+                    // The request this message belongs to has already been dispatched and completed: e.g. an upgraded
+                    // request resumed and completed by an application thread (WebSocket session closed) while a worker
+                    // was still delivering data read from the upgraded connection. It is not a new HTTP request: dispatching
+                    // it again would serve the same request packet twice, which the completing thread is recycling.
+                    return dropLateContent(ctx, connection, httpContent);
+                }
                 // It's a new HTTP request
                 final HttpRequestPacket request = (HttpRequestPacket) httpContent.getHttpHeader();
                 final HttpResponsePacket response = request.getResponse();
@@ -163,6 +182,7 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
                 handlerRequest = createRequest();
                 handlerRequest.parameters.setLimit(config.getMaxRequestParameters());
                 httpRequestInProgress.set(context, handlerRequest);
+                httpRequestDispatched.set(context, context);
                 if (LOGGER.isLoggable(Level.FINEST)) {
                     LOGGER.log(Level.FINEST, "[{0}][S] {1} {2} {3} {4}",
                                new Object[]{Thread.currentThread().getName(), httpRequestInProgress,
@@ -403,12 +423,29 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
 
     // --------------------------------------------------------- Private Methods
 
+    /**
+     * Drops the content of an HTTP request, which has already been dispatched and completed, instead of dispatching it
+     * as a new HTTP request. Its request packet may be being recycled by another thread: only the size is logged.
+     */
+    private static NextAction dropLateContent(final FilterChainContext ctx, final Connection connection, final HttpContent httpContent) {
+        LOGGER.log(Level.FINE, "Dropping {0} bytes received for an already completed HTTP request on {1}",
+                   new Object[]{httpContent.getContent().remaining(), connection});
+        httpContent.recycle();
+        return ctx.getStopAction();
+    }
+
     private NextAction afterService(final FilterChainContext ctx, final Connection connection, final Request request, final Response response)
             throws IOException {
 
-        final HttpContext context = request.getRequest().getProcessingState().getHttpContext();
+        final HttpRequestPacket requestPacket = request.getRequest();
+        final HttpContext context = requestPacket == null ? null : requestPacket.getProcessingState().getHttpContext();
+        if (context == null) {
+            // The request (or its packet) has already been completed and recycled, while this thread was still serving it.
+            // It must not be finished or recycled again: fail, so that the filter chain closes the connection.
+            throw new IllegalStateException("HTTP request completed after it has been recycled, connection=" + connection);
+        }
 
-        if (request.getRequest().isUpgrade() && !response.getResponse().isUpgrade()) {
+        if (requestPacket.isUpgrade() && !response.getResponse().isUpgrade()) {
             request.getRequest().setIgnoreContentModifiers(false);
         }
 
