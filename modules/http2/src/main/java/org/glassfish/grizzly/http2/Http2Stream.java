@@ -547,8 +547,9 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
 
                 break;
             case 2: {   // might be a trailing headers, which is ok
-                if (isEOS) {
-                    break;  // trailing headers
+                if (isEOS) {  // trailing headers
+                    onReceiveEndOfStream();
+                    break;
                 }
                 
                 // otherwise goto "default" and throw an error
@@ -636,6 +637,13 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
         
         if (isFirstBufferCached) {
             http2Session.streamsToFlushInput.add(this);
+        }
+
+        // END_STREAM on a DATA frame (the request has a body) must drive the same receive-side state transition as
+        // END_STREAM on the HEADERS frame does in onRcvHeaders(). Otherwise the stream never reaches CLOSED, and
+        // Http2Session never removes it from its streams map.
+        if (fin) {
+            onReceiveEndOfStream();
         }
     }
     
