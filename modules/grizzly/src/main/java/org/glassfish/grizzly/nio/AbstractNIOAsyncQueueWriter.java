@@ -649,6 +649,20 @@ public abstract class AbstractNIOAsyncQueueWriter extends AbstractWriter<SocketA
 
     protected abstract RecordWriteResult write0(NIOConnection connection, AsyncWriteQueueRecord queueRecord) throws IOException;
 
+    /**
+     * Returns the number of bytes of the connection's write queue to release after {@code written} bytes of the record
+     * have been written. An uncountable record (e.g. a {@link org.glassfish.grizzly.FileChunk}) reserved
+     * {@link AsyncWriteQueueRecord#UNCOUNTABLE_RECORD_SPACE_VALUE} bytes whatever its size, so it releases them once it's
+     * finished and nothing before.
+     */
+    protected static long bytesToReleaseAfterWrite(final AsyncWriteQueueRecord queueRecord, final long written) {
+        if (queueRecord.isUncountable()) {
+            return queueRecord.isFinished() ? AsyncWriteQueueRecord.UNCOUNTABLE_RECORD_SPACE_VALUE : 0;
+        }
+
+        return written;
+    }
+
     protected abstract void onReadyToWrite(NIOConnection connection) throws IOException;
 
     /**
