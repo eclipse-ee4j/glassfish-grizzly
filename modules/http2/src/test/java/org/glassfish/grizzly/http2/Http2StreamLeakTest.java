@@ -156,22 +156,24 @@ public class Http2StreamLeakTest extends AbstractHttp2Test {
     // -------------------------------------------------------- Private Methods
 
     private void assertCompletedStreamsCleanedUp() throws Exception {
-        // Let the server finish closing the last stream(s).
-        Thread.sleep(500);
-
         final Http2Session session = serverSession.get();
         assertNotNull(session);
-        final int retained = streamsMapSize(session);
-        assertTrue("Server retained " + retained + " of " + REQUEST_COUNT
+        // The server may still be closing the last stream(s), so wait for the cleanup instead of a fixed delay.
+        final boolean cleanedUp = waitFor(() -> streamsMapSize(session) <= MAX_CONCURRENT_STREAMS, 10_000);
+        assertTrue("Server retained " + streamsMapSize(session) + " of " + REQUEST_COUNT
                 + " completed streams in Http2Session.streamsMap; closed streams are not being cleaned up",
-                retained <= MAX_CONCURRENT_STREAMS);
+                cleanedUp);
     }
 
     private static int streamsMapSize(final Http2Session session) throws Exception {
-        final Field field = Http2Session.class.getDeclaredField("streamsMap");
-        field.setAccessible(true);
-        // Read after the connection has gone idle, so no lock is needed.
-        return ((Map<?, ?>) field.get(session)).size();
+        final Field mapField = Http2Session.class.getDeclaredField("streamsMap");
+        final Field lockField = Http2Session.class.getDeclaredField("sessionLock");
+        mapField.setAccessible(true);
+        lockField.setAccessible(true);
+        // The server threads may still modify the map, so read it under the session lock.
+        synchronized (lockField.get(session)) {
+            return ((Map<?, ?>) mapField.get(session)).size();
+        }
     }
 
     private Connection<?> getConnection() throws Exception {
