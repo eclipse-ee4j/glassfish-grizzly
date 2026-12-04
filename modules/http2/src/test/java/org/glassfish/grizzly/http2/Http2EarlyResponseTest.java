@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.glassfish.grizzly.Connection;
 import org.glassfish.grizzly.SocketConnectorHandler;
@@ -67,6 +68,7 @@ public class Http2EarlyResponseTest extends AbstractHttp2Test {
 
     private final Map<String, CountDownLatch> responseLatches = new ConcurrentHashMap<>();
     private final Map<String, Integer> responseStatuses = new ConcurrentHashMap<>();
+    private final AtomicReference<Http2Stream> earlyServerStream = new AtomicReference<>();
 
     @Before
     public void before() throws Exception {
@@ -78,6 +80,7 @@ public class Http2EarlyResponseTest extends AbstractHttp2Test {
         httpServer.getServerConfiguration().addHttpHandler(new HttpHandler() {
             @Override
             public void service(final Request request, final Response response) throws Exception {
+                earlyServerStream.set(Http2Stream.getStreamFor(request.getRequest()));
                 response.setStatus(413);
                 response.setContentType("text/plain");
                 response.getWriter().write("too large");
@@ -117,21 +120,18 @@ public class Http2EarlyResponseTest extends AbstractHttp2Test {
         assertTrue("No response to /early", responseLatches.get("/early").await(10, TimeUnit.SECONDS));
         assertEquals(Integer.valueOf(413), responseStatuses.get("/early"));
 
-        // Give the server time to finish closing the stream locally (both input and output finalized).
-        Thread.sleep(500);
+        // Wait until the server has finished the stream locally (both input and output finalized).
+        final Http2Stream serverStream = earlyServerStream.get();
+        assertTrue("Server did not finish the early-answered stream locally",
+                waitFor(() -> serverStream.getState() == Http2Stream.State.HALF_CLOSED_LOCAL, 10_000));
 
         // 3. The client finishes its upload: final DATA frame with END_STREAM. This is legal: the server
         //    sent END_STREAM but no RST_STREAM, so the stream is only half-closed (local) on the server side.
         connection.write(HttpContent.builder(upload).content(Buffers.wrap(memoryManager, "last-chunk")).last(true).build());
 
-        // Let the server process the final DATA frame.
-        Thread.sleep(500);
-
-        final Http2Session clientSession = Http2Session.get(connection);
-        assertFalse("Server sent GOAWAY after receiving the final DATA frame of an early-answered upload",
-                clientSession.isGoingAway());
-
-        // 4. The connection must still be usable for new streams.
+        // 4. The connection must still be usable for new streams. The server processes the frames of a connection
+        //    in order, so once /ping is answered, the final DATA frame above has been processed. Had the server sent
+        //    GOAWAY for it, the new stream would have been ignored and /ping would not be answered.
         final HttpRequestPacket ping = HttpRequestPacket.builder().method(Method.GET).uri("/ping")
                 .protocol(Protocol.HTTP_2_0).host("localhost:" + PORT).build();
         connection.write(HttpContent.builder(ping).content(Buffers.EMPTY_BUFFER).last(true).build());
@@ -139,6 +139,11 @@ public class Http2EarlyResponseTest extends AbstractHttp2Test {
         assertTrue("Connection unusable after early response: no response to follow-up /ping request",
                 responseLatches.get("/ping").await(10, TimeUnit.SECONDS));
         assertEquals(Integer.valueOf(200), responseStatuses.get("/ping"));
+
+        assertFalse("Server sent GOAWAY after receiving the final DATA frame of an early-answered upload",
+                Http2Session.get(connection).isGoingAway());
+        // The final DATA frame's END_STREAM completes the stream on the server side.
+        assertEquals(Http2Stream.State.CLOSED, serverStream.getState());
     }
 
     // -------------------------------------------------------- Private Methods
