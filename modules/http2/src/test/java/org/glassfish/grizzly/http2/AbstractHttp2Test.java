@@ -21,6 +21,7 @@ import java.io.UnsupportedEncodingException;
 import java.net.URL;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
 
@@ -236,5 +237,26 @@ public abstract class AbstractHttp2Test {
         public static HttpHandlerRegistration of(final HttpHandler httpHandler, final String... mappings) {
             return new HttpHandlerRegistration(httpHandler, mappings);
         }
+    }
+
+    @FunctionalInterface
+    protected interface Condition {
+        boolean test() throws Exception;
+    }
+
+    /**
+     * Waits until the condition holds or the timeout expires, polling it at a short interval.
+     *
+     * @return {@code true} if the condition holds, {@code false} on timeout
+     */
+    protected static boolean waitFor(final Condition condition, final long timeoutMillis) throws Exception {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!condition.test()) {
+            if (System.nanoTime() - deadline > 0) {
+                return false;
+            }
+            Thread.sleep(10);
+        }
+        return true;
     }
 }
