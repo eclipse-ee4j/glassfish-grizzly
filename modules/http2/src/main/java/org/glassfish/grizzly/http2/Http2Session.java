@@ -1456,6 +1456,9 @@ public class Http2Session {
                 }
                 streamsClosedWithConnection = true;
                 streams = new ArrayList<>(streamsMap.values());
+                // The connection is gone, so no frame can be routed to these streams any more. Dropping them here
+                // keeps a closed session that is still referenced elsewhere from also retaining all of its streams.
+                streamsMap.clear();
             }
 
             // pass the connection's close cause on, so pending stream writes fail with the actual reason
