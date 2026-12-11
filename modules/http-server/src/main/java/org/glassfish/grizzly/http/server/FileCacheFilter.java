@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2010, 2020 Oracle and/or its affiliates. All rights reserved.
  *
  * This program and the accompanying materials are made available under the
@@ -97,7 +98,9 @@ public class FileCacheFilter extends BaseFilter {
                     return flush(ctx);
                 }
 
-                return fileCache.isFileSendEnabled() && !request.isSecure() ? sendFileZeroCopy(ctx, response, cacheEntry, isServeCompressed)
+                // a zero-copy file transfer can't be encrypted, nor be framed into HTTP/2 DATA frames
+                final boolean zeroCopy = fileCache.isFileSendEnabled() && !request.isSecure() && !Response.isHttp2(request);
+                return zeroCopy ? sendFileZeroCopy(ctx, response, cacheEntry, isServeCompressed)
                         : sendFileUsingBuffers(ctx, response, cacheEntry, isServeCompressed);
             }
         }
