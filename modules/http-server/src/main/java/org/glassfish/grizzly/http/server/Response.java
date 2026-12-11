@@ -46,6 +46,7 @@ import org.glassfish.grizzly.filterchain.FilterChainContext;
 import org.glassfish.grizzly.http.Cookie;
 import org.glassfish.grizzly.http.Cookies;
 import org.glassfish.grizzly.http.HttpContext;
+import org.glassfish.grizzly.http.HttpRequestPacket;
 import org.glassfish.grizzly.http.HttpResponsePacket;
 import org.glassfish.grizzly.http.Protocol;
 import org.glassfish.grizzly.http.io.InputBuffer;
@@ -200,7 +201,8 @@ public class Response {
             final DelayedExecutor.DelayQueue<SuspendTimeout> delayQueue, final HttpServerFilter serverFilter) {
         this.request = request;
         this.response = response;
-        sendFileEnabled = serverFilter != null && serverFilter.getConfiguration().isSendFileEnabled();
+        // HTTP/2 carries the content in DATA frames, which a zero-copy file transfer would bypass
+        sendFileEnabled = serverFilter != null && serverFilter.getConfiguration().isSendFileEnabled() && !isHttp2(request.getRequest());
         outputBuffer.initialize(this, ctx);
         this.ctx = ctx;
         this.httpContext = HttpContext.get(ctx);
@@ -1848,6 +1850,18 @@ public class Response {
 
     public boolean isSendFileEnabled() {
         return sendFileEnabled;
+    }
+
+    /**
+     * Returns <code>true</code> if the request has been received over HTTP/2. A protocol, which can't be parsed (it may
+     * come from an AJP proxy as is), is not HTTP/2.
+     */
+    static boolean isHttp2(final HttpRequestPacket request) {
+        try {
+            return request.getProtocol() == Protocol.HTTP_2_0;
+        } catch (IllegalStateException e) {
+            return false;
+        }
     }
 
     public final class SuspendedContextImpl implements SuspendContext {
