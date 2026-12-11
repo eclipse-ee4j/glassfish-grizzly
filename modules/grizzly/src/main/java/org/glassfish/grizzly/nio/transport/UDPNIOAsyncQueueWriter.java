@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2008, 2020 Oracle and/or its affiliates. All rights reserved.
  *
  * This program and the accompanying materials are made available under the
@@ -46,15 +47,14 @@ public final class UDPNIOAsyncQueueWriter extends AbstractNIOAsyncQueueWriter {
         final RecordWriteResult<WritableMessage, SocketAddress> writeResult = queueRecord.getCurrentResult();
 
         if (queueRecord.remaining() == 0) {
-            return writeResult.lastWriteResult(0, queueRecord.isUncountable() ? AsyncWriteQueueRecord.UNCOUNTABLE_RECORD_SPACE_VALUE : 0);
-
+            return writeResult.lastWriteResult(0, bytesToReleaseAfterWrite(queueRecord, 0));
         }
 
         final WritableMessage outputMessage = queueRecord.getMessage();
         final SocketAddress dstAddress = (SocketAddress) queueRecord.getDstAddress();
         final long written = ((UDPNIOTransport) transport).write((UDPNIOConnection) connection, dstAddress, outputMessage, writeResult);
 
-        return writeResult.lastWriteResult(written, written);
+        return writeResult.lastWriteResult(written, bytesToReleaseAfterWrite(queueRecord, written));
     }
 
     @Override
