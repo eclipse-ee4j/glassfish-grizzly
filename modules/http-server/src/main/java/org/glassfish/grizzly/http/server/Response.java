@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2008, 2020 Oracle and/or its affiliates. All rights reserved.
  * Copyright 2004 The Apache Software Foundation
  *
@@ -247,6 +248,9 @@ public class Response {
         sendFileEnabled = false;
         response = null;
         ctx = null;
+        // Pooled responses live on in ThreadCache; a stale HttpContext would keep the last Http2Stream (and its
+        // session and connection) reachable until this worker thread serves another request.
+        httpContext = null;
         suspendState = SuspendState.NONE;
 
         cacheEnabled = false;

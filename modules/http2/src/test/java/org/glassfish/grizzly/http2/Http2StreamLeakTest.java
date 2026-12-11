@@ -59,6 +59,9 @@ import org.junit.Test;
  * {@link Http2Stream.State#CLOSED} once the exchange completes, so that the periodic cleanup in
  * {@link Http2Session#deregisterStream()} can remove them from the session's streams map. Otherwise the
  * map grows by one entry per request for the lifetime of the connection.
+ * <p>
+ * Completed streams must also not stay reachable after the exchange or the connection has ended: neither from a
+ * pooled {@link Response}, nor from the streams map of a session whose connection has been closed.
  */
 public class Http2StreamLeakTest extends AbstractHttp2Test {
 
@@ -69,6 +72,7 @@ public class Http2StreamLeakTest extends AbstractHttp2Test {
     private HttpServer httpServer;
 
     private final AtomicReference<Http2Session> serverSession = new AtomicReference<>();
+    private final AtomicReference<Response> lastServerResponse = new AtomicReference<>();
     private volatile CountDownLatch responseLatch;
     private volatile int lastStatus;
 
@@ -93,6 +97,7 @@ public class Http2StreamLeakTest extends AbstractHttp2Test {
             @Override
             public void service(final Request request, final Response response) throws Exception {
                 serverSession.compareAndSet(null, Http2Stream.getStreamFor(request.getRequest()).getHttp2Session());
+                lastServerResponse.set(response);
 
                 // Consume the whole body, as a well-behaved handler would.
                 final InputStream in = request.getInputStream();
@@ -153,6 +158,50 @@ public class Http2StreamLeakTest extends AbstractHttp2Test {
         }
     }
 
+    @Test
+    public void testRecycledResponseDoesNotRetainHttpContext() throws Exception {
+        final Connection<?> connection = getConnection();
+
+        responseLatch = new CountDownLatch(1);
+        connection.write(createGetRequest());
+        assertTrue("No response to the request", responseLatch.await(10, TimeUnit.SECONDS));
+        assertEquals(200, lastStatus);
+
+        // Once recycled, the Response is kept for reuse by the worker thread. Its HttpContext references the
+        // request's Http2Stream (and with it, the session and connection), so it has to be released on recycle.
+        final Response response = lastServerResponse.get();
+        assertNotNull(response);
+        final Field httpContextField = Response.class.getDeclaredField("httpContext");
+        httpContextField.setAccessible(true);
+        assertTrue("The recycled Response still references the HttpContext of the completed request",
+                waitFor(() -> httpContextField.get(response) == null, 10_000));
+    }
+
+    @Test
+    public void testStreamsAreRemovedFromStreamsMapWhenConnectionCloses() throws Exception {
+        final Connection<?> connection = getConnection();
+
+        // Fewer completed streams than the high-water mark, so the periodic cleanup leaves them in the map.
+        final int requestCount = 3;
+        for (int i = 0; i < requestCount; i++) {
+            responseLatch = new CountDownLatch(1);
+            connection.write(createGetRequest());
+            assertTrue("No response to request " + i, responseLatch.await(10, TimeUnit.SECONDS));
+            assertEquals(200, lastStatus);
+        }
+
+        final Http2Session session = serverSession.get();
+        assertNotNull(session);
+        assertTrue("Expected the completed streams to still be in the streams map before the connection closes",
+                streamsMapSize(session) > 0);
+
+        connection.closeSilently();
+
+        assertTrue("Server retained " + streamsMapSize(session)
+                + " streams in Http2Session.streamsMap after the connection was closed",
+                waitFor(() -> streamsMapSize(session) == 0, 10_000));
+    }
+
     // -------------------------------------------------------- Private Methods
 
     private void assertCompletedStreamsCleanedUp() throws Exception {
@@ -174,6 +223,13 @@ public class Http2StreamLeakTest extends AbstractHttp2Test {
         synchronized (lockField.get(session)) {
             return ((Map<?, ?>) mapField.get(session)).size();
         }
+    }
+
+    private static HttpContent createGetRequest() {
+        // HEADERS with END_STREAM: a complete request without a body.
+        final HttpRequestPacket request = HttpRequestPacket.builder().method(Method.GET).uri("/path")
+                .protocol(Protocol.HTTP_2_0).host("localhost:" + PORT).build();
+        return HttpContent.builder(request).content(Buffers.EMPTY_BUFFER).last(true).build();
     }
 
     private Connection<?> getConnection() throws Exception {
