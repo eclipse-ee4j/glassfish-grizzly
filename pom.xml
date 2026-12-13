@@ -89,7 +89,7 @@
     </modules>
 
     <properties>
-        <java.version>21</java.version>
+        <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <servlet-version>6.1.0</servlet-version>
         <maven-plugin.version>1.0.0</maven-plugin.version>
@@ -164,7 +164,6 @@
                     <artifactId>maven-compiler-plugin</artifactId>
                     <version>3.15.0</version>
                     <configuration>
-                        <release>${java.version}</release>
                         <compilerArgument>-Xlint:unchecked,deprecation,fallthrough,finally,cast,dep-ann,empty,overrides</compilerArgument>
                     </configuration>
                 </plugin>
@@ -224,7 +223,7 @@
                         <url>${project.url}</url>
                         <instructions>
                             <_noimportjava>true</_noimportjava>
-                            <_runee>JavaSE-${java.version}</_runee>
+                            <_runee>JavaSE-${maven.compiler.release}</_runee>
                             <Import-Package>
                                 !android.os,
                                 *,
@@ -248,7 +247,7 @@
                         <configuration>
                             <rules>
                                 <requireJavaVersion>
-                                    <version>[${java.version},)</version>
+                                    <version>[${maven.compiler.release},)</version>
                                 </requireJavaVersion>
                                 <requireMavenVersion>
                                     <version>3.9.16</version>
