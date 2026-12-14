@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2010, 2020 Oracle and/or its affiliates. All rights reserved.
  *
  * This program and the accompanying materials are made available under the
@@ -131,73 +132,72 @@ public class GZipDecoder extends AbstractTransformer<Buffer, Buffer> {
         final int size = byteBufferArray.size();
 
         Buffer resultBuffer = null;
+        // the number of input bytes inflated: the position of the buffer is moved by it once the ByteBuffers have been
+        // restored, as a ByteBuffer may be the buffer's own one, whose position restore() would move back
+        int consumed = 0;
 
-        for (int i = 0; i < size; i++) {
-            final ByteBuffer byteBuffer = byteBuffers[i];
-            final int len = byteBuffer.remaining();
+        try {
+            for (int i = 0; i < size; i++) {
+                final ByteBuffer byteBuffer = byteBuffers[i];
+                final int len = byteBuffer.remaining();
 
-            final byte[] array;
-            final int offset;
-            if (byteBuffer.hasArray()) {
-                array = byteBuffer.array();
-                offset = byteBuffer.arrayOffset() + byteBuffer.position();
-            } else {
-                // @TODO allocate byte array via MemoryUtils
-                array = new byte[len];
-                offset = 0;
-                byteBuffer.get(array);
-                byteBuffer.position(byteBuffer.position() - len);
+                final byte[] array;
+                final int offset;
+                if (byteBuffer.hasArray()) {
+                    array = byteBuffer.array();
+                    offset = byteBuffer.arrayOffset() + byteBuffer.position();
+                } else {
+                    // @TODO allocate byte array via MemoryUtils
+                    array = new byte[len];
+                    offset = 0;
+                    byteBuffer.get(array);
+                    byteBuffer.position(byteBuffer.position() - len);
+                }
+
+                inflater.setInput(array, offset, len);
+
+                int lastInflated;
+                do {
+                    final Buffer decodedBuffer = memoryManager.allocate(bufferSize);
+                    final ByteBuffer decodedBB = decodedBuffer.toByteBuffer();
+                    final byte[] decodedArray = decodedBB.array();
+                    final int decodedArrayOffs = decodedBB.arrayOffset() + decodedBB.position();
+
+                    try {
+                        lastInflated = inflater.inflate(decodedArray, decodedArrayOffs, bufferSize);
+                    } catch (DataFormatException e) {
+                        decodedBuffer.dispose();
+                        String s = e.getMessage();
+                        throw new IllegalStateException(s != null ? s : "Invalid ZLIB data format");
+                    }
+
+                    if (lastInflated > 0) {
+                        inCrc32.update(decodedArray, decodedArrayOffs, lastInflated);
+                        decodedBuffer.position(lastInflated);
+                        decodedBuffer.trim();
+                        resultBuffer = Buffers.appendBuffers(memoryManager, resultBuffer, decodedBuffer);
+                    } else {
+                        decodedBuffer.dispose();
+                        if (inflater.finished() || inflater.needsDictionary()) {
+                            consumed += byteBuffer.remaining() - inflater.getRemaining();
+
+                            state.setDecodeStatus(DecodeStatus.TRAILER);
+                            return resultBuffer;
+                        }
+                    }
+                } while (lastInflated > 0);
+
+                consumed += byteBuffer.remaining();
             }
 
-            inflater.setInput(array, offset, len);
-
-            int lastInflated;
-            do {
-                final Buffer decodedBuffer = memoryManager.allocate(bufferSize);
-                final ByteBuffer decodedBB = decodedBuffer.toByteBuffer();
-                final byte[] decodedArray = decodedBB.array();
-                final int decodedArrayOffs = decodedBB.arrayOffset() + decodedBB.position();
-
-                try {
-                    lastInflated = inflater.inflate(decodedArray, decodedArrayOffs, bufferSize);
-                } catch (DataFormatException e) {
-                    decodedBuffer.dispose();
-                    String s = e.getMessage();
-                    throw new IllegalStateException(s != null ? s : "Invalid ZLIB data format");
-                }
-
-                if (lastInflated > 0) {
-                    inCrc32.update(decodedArray, decodedArrayOffs, lastInflated);
-                    decodedBuffer.position(lastInflated);
-                    decodedBuffer.trim();
-                    resultBuffer = Buffers.appendBuffers(memoryManager, resultBuffer, decodedBuffer);
-                } else {
-                    decodedBuffer.dispose();
-                    if (inflater.finished() || inflater.needsDictionary()) {
-                        final int remainder = inflater.getRemaining();
-
-                        final int remaining = byteBuffer.remaining();
-
-                        byteBufferArray.restore();
-                        byteBufferArray.recycle();
-
-                        buffer.position(buffer.position() + remaining - remainder);
-
-                        state.setDecodeStatus(DecodeStatus.TRAILER);
-                        return resultBuffer;
-                    }
-                }
-            } while (lastInflated > 0);
-
-            final int remaining = byteBuffer.remaining();
-
+            return resultBuffer;
+        } finally {
+            // restored and recycled once, after all the ByteBuffers have been used, whatever the outcome
             byteBufferArray.restore();
             byteBufferArray.recycle();
 
-            buffer.position(buffer.position() + remaining);
+            buffer.position(buffer.position() + consumed);
         }
-
-        return resultBuffer;
     }
 
     private boolean initializeInput(final Buffer buffer, final GZipInputState state) {

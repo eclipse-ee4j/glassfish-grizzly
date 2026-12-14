@@ -17,17 +17,28 @@
 
 package org.glassfish.grizzly;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPOutputStream;
 
+import org.glassfish.grizzly.attributes.AttributeHolder;
+import org.glassfish.grizzly.attributes.AttributeStorage;
+import org.glassfish.grizzly.compression.zip.GZipDecoder;
 import org.glassfish.grizzly.compression.zip.GZipFilter;
 import org.glassfish.grizzly.filterchain.BaseFilter;
 import org.glassfish.grizzly.filterchain.FilterChainBuilder;
@@ -36,7 +47,9 @@ import org.glassfish.grizzly.filterchain.NextAction;
 import org.glassfish.grizzly.filterchain.TransportFilter;
 import org.glassfish.grizzly.impl.FutureImpl;
 import org.glassfish.grizzly.impl.SafeFutureImpl;
+import org.glassfish.grizzly.memory.Buffers;
 import org.glassfish.grizzly.memory.ByteBufferManager;
+import org.glassfish.grizzly.memory.ByteBufferWrapper;
 import org.glassfish.grizzly.memory.HeapMemoryManager;
 import org.glassfish.grizzly.memory.MemoryManager;
 import org.glassfish.grizzly.nio.transport.TCPNIOConnectorHandler;
@@ -66,6 +79,88 @@ public class GZipTest {
     @Parameterized.Parameters
     public static Collection<Object[]> getLazySslInit() {
         return Arrays.asList(new Object[][] { { new HeapMemoryManager() }, { new ByteBufferManager() }, });
+    }
+
+    /**
+     * A composite input, such as content gathered from several reads or frames, is inflated as a whole, with parts of
+     * several {@link Buffer} implementations (heap, direct, read-only, part of a larger array), wherever the gzip header,
+     * the end of the deflate data and the gzip trailer fall.
+     */
+    @Test
+    public void testDecodeCompositeInput() throws Exception {
+        final byte[] data = new byte[50_000];
+        final Random random = new Random(1);
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) ('a' + random.nextInt(26));
+        }
+        final ByteArrayOutputStream gzipped = new ByteArrayOutputStream();
+        try (GZIPOutputStream out = new GZIPOutputStream(gzipped)) {
+            out.write(data);
+        }
+        final byte[] gzip = gzipped.toByteArray();
+
+        for (final int partSize : new int[] { gzip.length / 3, 4096, 333, 7, 3 }) {
+            Buffer input = null;
+            final List<byte[]> partBytes = new ArrayList<>();
+            final List<Buffer> parts = new ArrayList<>();
+            for (int start = 0; start < gzip.length; start += partSize) {
+                final byte[] bytes = Arrays.copyOfRange(gzip, start, Math.min(start + partSize, gzip.length));
+                final Buffer part = wrap(bytes, parts.size());
+                partBytes.add(bytes);
+                parts.add(part);
+                input = Buffers.appendBuffers(manager, input, part);
+            }
+
+            final AttributeHolder attributes = Grizzly.DEFAULT_ATTRIBUTE_BUILDER.createUnsafeAttributeHolder();
+            final AttributeStorage storage = () -> attributes;
+            final GZipDecoder decoder = new GZipDecoder();
+            decoder.setMemoryManager(manager);
+            final TransformationResult<Buffer, Buffer> result = decoder.transform(storage, input);
+
+            final String message = "parts of " + partSize + " bytes";
+            assertEquals(message, TransformationResult.Status.COMPLETE, result.getStatus());
+            final Buffer decoded = result.getMessage();
+            final byte[] decodedBytes = new byte[decoded.remaining()];
+            decoded.get(decodedBytes);
+            assertArrayEquals(message, data, decodedBytes);
+            // the gzip trailer has been read as well
+            assertFalse(message, input.hasRemaining());
+            // and the parts are left as they were
+            for (int i = 0; i < parts.size(); i++) {
+                final Buffer part = parts.get(i);
+                final byte[] bytes = new byte[part.remaining()];
+                part.get(bytes);
+                assertArrayEquals(message + ", part " + i, partBytes.get(i), bytes);
+            }
+        }
+    }
+
+    /**
+     * Wraps a part of a composite input into one of several {@link Buffer} implementations, in turn.
+     */
+    private Buffer wrap(final byte[] part, final int partIndex) {
+        switch (partIndex % 4) {
+        case 0: {
+            final Buffer buffer = manager.allocate(part.length);
+            buffer.put(part);
+            buffer.flip();
+            return buffer;
+        }
+        case 1: {
+            final ByteBuffer direct = ByteBuffer.allocateDirect(part.length);
+            direct.put(part).flip();
+            return new ByteBufferWrapper(direct);
+        }
+        case 2:
+            // read-only: no accessible array
+            return new ByteBufferWrapper(ByteBuffer.wrap(part).asReadOnlyBuffer());
+        default: {
+            // a part of a larger array
+            final byte[] array = new byte[part.length + 10];
+            System.arraycopy(part, 0, array, 5, part.length);
+            return Buffers.wrap(manager, array, 5, part.length);
+        }
+        }
     }
 
     @Test
