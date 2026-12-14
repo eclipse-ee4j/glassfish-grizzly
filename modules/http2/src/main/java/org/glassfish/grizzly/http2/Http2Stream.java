@@ -342,7 +342,21 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
         close0(null, CloseType.LOCALLY, cause, false);
     }
 
-    void close0(final CompletionHandler<Closeable> completionHandler, final CloseType closeType, final IOException cause,
+    /**
+     * Closes the stream like {@link #closeWithReason(IOException)}, unless it has been closed already.
+     *
+     * @param cause the cause the stream is closed with
+     * @return <tt>true</tt> if this call has closed the stream, or <tt>false</tt> if it had been closed before, e.g. by
+     * the peer's RST_STREAM
+     */
+    boolean tryCloseWithReason(final IOException cause) {
+        return close0(null, CloseType.LOCALLY, cause, false);
+    }
+
+    /**
+     * @return <tt>true</tt> if this call has closed the stream, or <tt>false</tt> if it had been closed before
+     */
+    boolean close0(final CompletionHandler<Closeable> completionHandler, final CloseType closeType, final IOException cause,
             final boolean isCloseOutputGracefully) {
 
         if (closeReasonUpdater.compareAndSet(this, null, new CloseReason(closeType, cause))) {
@@ -364,7 +378,9 @@ public class Http2Stream implements AttributeStorage, OutputSink, Closeable {
             if (completionHandler != null) {
                 completionHandler.completed(this);
             }
+            return true;
         }
+        return false;
     }
 
     /**

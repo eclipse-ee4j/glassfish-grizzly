@@ -1793,30 +1793,8 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
         }
     }
 
-    final HttpContent encodeContent(final Connection connection, HttpContent httpContent) {
-
-        final HttpHeader httpHeader = httpContent.getHttpHeader();
-        final List<ContentEncoding> encodings = httpHeader.getContentEncodings(true);
-
-        for (int i = 0, len = encodings.size(); i < len; i++) {
-            // Encode
-            final ContentEncoding encoding = encodings.get(i);
-
-            HttpProbeNotifier.notifyContentEncodingSerialize(this, connection, httpHeader, httpContent.getContent(), encoding);
-
-            final HttpContent encodedContent = encoding.encode(connection, httpContent);
-
-            if (encodedContent == null) {
-                httpContent.recycle();
-                return null;
-            }
-
-            HttpProbeNotifier.notifyContentEncodingSerializeResult(this, connection, httpHeader, encodedContent.getContent(), encoding);
-
-            httpContent = encodedContent;
-        }
-
-        return httpContent;
+    final HttpContent encodeContent(final Connection connection, final HttpContent httpContent) {
+        return encodeContent(this, connection, httpContent, true);
     }
 
     final void setContentEncodingsOnParsing(final HttpHeader httpHeader) {
@@ -1864,48 +1842,7 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
     }
 
     final void setContentEncodingsOnSerializing(final HttpHeader httpHeader) {
-        if (httpHeader.isIgnoreContentModifiers()) {
-            // ignore the content encoding
-            return;
-        }
-
-        // If content encoders have been already set - skip lookup phase
-        if (httpHeader.isContentEncodingsSelected()) {
-            return;
-        }
-
-        httpHeader.setContentEncodingsSelected(true);
-
-        final ContentEncoding[] encodingsLibrary = contentEncodings.getArray();
-        if (encodingsLibrary == null) {
-            return;
-        }
-
-        final DataChunk bc = httpHeader.getHeaders().getValue(Header.ContentEncoding);
-
-        final boolean isSomeEncodingApplied = bc != null && bc.getLength() > 0;
-        if (isSomeEncodingApplied && bc.equals("identity")) {
-            // remove the header as it's illegal to include the content-encoding
-            // header with a value of identity. Since the value is identity,
-            // return without applying any transformation.
-            httpHeader.getHeaders().removeHeader(Header.ContentEncoding);
-            return;
-        }
-
-        final List<ContentEncoding> httpPacketEncoders = httpHeader.getContentEncodings(true);
-
-        for (ContentEncoding encoding : encodingsLibrary) {
-            if (isSomeEncodingApplied) {
-                // If the current encoding is already applied - don't add it to httpPacketEncoders
-                if (lookupAlias(encoding, bc, 0)) {
-                    continue;
-                }
-            }
-
-            if (encoding.wantEncode(httpHeader)) {
-                httpPacketEncoders.add(encoding);
-            }
-        }
+        setContentEncodingsOnSerializing(httpHeader, contentEncodings.getArray());
     }
 
     private ContentEncoding lookupContentEncoding(final DataChunk bc, final int startIdx) {
@@ -1940,24 +1877,6 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
             // assume "Identity"
             return httpContent.getContent();
         }
-    }
-
-    private static boolean lookupAlias(final ContentEncoding encoding, final DataChunk aliasBuffer, final int startIdx) {
-
-        final String[] aliases = encoding.getAliases();
-
-        for (String alias : aliases) {
-            final int aliasLen = alias.length();
-
-            for (int i = 0; i < aliasLen; i++) {
-                if (aliasBuffer.startsWithIgnoreCase(alias, startIdx)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-
     }
 
     /**

@@ -53,7 +53,9 @@ import org.glassfish.grizzly.filterchain.FilterChainContext;
 import org.glassfish.grizzly.filterchain.FilterChainEvent;
 import org.glassfish.grizzly.filterchain.NextAction;
 import org.glassfish.grizzly.filterchain.ShutdownEvent;
+import org.glassfish.grizzly.http.ContentEncoding;
 import org.glassfish.grizzly.http.HttpBrokenContentException;
+import org.glassfish.grizzly.http.HttpCodecFilter;
 import org.glassfish.grizzly.http.HttpContent;
 import org.glassfish.grizzly.http.HttpContext;
 import org.glassfish.grizzly.http.HttpEvents;
@@ -78,6 +80,7 @@ import org.glassfish.grizzly.http2.frames.SettingsFrame;
 import org.glassfish.grizzly.impl.FutureImpl;
 import org.glassfish.grizzly.memory.Buffers;
 import org.glassfish.grizzly.ssl.SSLUtils;
+import org.glassfish.grizzly.utils.ArraySet;
 
 /**
  *
@@ -182,12 +185,63 @@ public class Http2ServerFilter extends Http2BaseFilter {
     private final Collection<Connection> activeConnections = new HashSet<>(1024);
     private final AtomicBoolean shuttingDown = new AtomicBoolean();
 
+    private final ArraySet<ContentEncoding> contentEncodings = new ArraySet<>(ContentEncoding.class);
+
+    // the HTTP codec filter of the filter chain, whose probes are notified about the content encoding
+    private HttpCodecFilter codecFilter;
+
     /**
      * Create a new {@link Http2ServerFilter} using the specified {@link Http2Configuration}. Configuration may be changed
      * post-construction by calling {@link #getConfiguration()}.
      */
     public Http2ServerFilter(final Http2Configuration configuration) {
         super(configuration);
+    }
+
+    /**
+     * Gets the {@link ContentEncoding}s, which may be applied to the HTTP/2 responses.
+     *
+     * @return the registered {@link ContentEncoding}s
+     * @since 5.0.4
+     */
+    public ContentEncoding[] getContentEncodings() {
+        return contentEncodings.obtainArrayCopy();
+    }
+
+    /**
+     * Adds the {@link ContentEncoding}, which may be applied to the HTTP/2 responses. {@link Http2AddOn} registers the
+     * content encodings of the listener's HTTP codec filter, so the HTTP/2 responses are compressed according to the same
+     * {@link org.glassfish.grizzly.http.CompressionConfig} as the HTTP/1.1 ones.
+     *
+     * @param contentEncoding the {@link ContentEncoding} to add
+     * @since 5.0.4
+     */
+    public void addContentEncoding(final ContentEncoding contentEncoding) {
+        contentEncodings.add(contentEncoding);
+    }
+
+    /**
+     * Removes the {@link ContentEncoding}.
+     *
+     * @param contentEncoding the {@link ContentEncoding} to remove
+     * @return <code>true</code> if the {@link ContentEncoding} was removed, otherwise <code>false</code>
+     * @since 5.0.4
+     */
+    public boolean removeContentEncoding(final ContentEncoding contentEncoding) {
+        return contentEncodings.remove(contentEncoding);
+    }
+
+    @Override
+    HttpCodecFilter getCodecFilter() {
+        return codecFilter;
+    }
+
+    /**
+     * Sets the HTTP codec filter of the filter chain, whose {@link org.glassfish.grizzly.http.HttpProbe}s are notified
+     * about the content encoding, as {@link Http2AddOn} does.
+     */
+    void setCodecFilter(final HttpCodecFilter codecFilter) {
+        this.codecFilter = codecFilter;
     }
 
     /**
@@ -524,6 +578,8 @@ public class Http2ServerFilter extends Http2BaseFilter {
         // reset the response object
         httpResponse.setStatus(HttpStatus.OK_200);
         httpResponse.getHeaders().clear();
+        // unlike the 101 response, the stream 1 response obeys the content modifiers (content encodings)
+        httpResponse.setIgnoreContentModifiers(false);
         httpRequest.setProtocol(Protocol.HTTP_2_0);
         httpResponse.setProtocol(Protocol.HTTP_2_0);
 
@@ -761,7 +817,7 @@ public class Http2ServerFilter extends Http2BaseFilter {
         assert stream != null;
 
         if (!response.isCommitted()) {
-            prepareOutgoingResponse(response);
+            prepareOutgoingResponse(response, entireHttpPacket);
         }
 
         final FilterChainContext.TransportContext transportContext = ctx.getTransportContext();
@@ -806,7 +862,7 @@ public class Http2ServerFilter extends Http2BaseFilter {
             request.setExpectContent(false);
 
             prepareOutgoingRequest(request);
-            prepareOutgoingResponse(request.getResponse());
+            prepareOutgoingResponse(request.getResponse(), null);
             final Http2Stream pushStream;
 
             http2Session.getNewClientStreamLock().lock();
@@ -872,7 +928,15 @@ public class Http2ServerFilter extends Http2BaseFilter {
         }
     }
 
-    private void prepareOutgoingResponse(final HttpResponsePacket response) {
+    /**
+     * Prepares the response headers for serialization.
+     *
+     * @param response the {@link HttpResponsePacket} to prepare
+     * @param firstPacket the first {@link HttpPacket} of the response being written, which commits it, or
+     * <code>null</code> if the response is prepared ahead of being written (server push), in which case no content
+     * encoding is selected yet
+     */
+    private void prepareOutgoingResponse(final HttpResponsePacket response, final HttpPacket firstPacket) {
         response.setProtocol(Protocol.HTTP_2_0);
 
         boolean entityBody = true;
@@ -898,6 +962,9 @@ public class Http2ServerFilter extends Http2BaseFilter {
             if (contentType != null) {
                 response.getHeaders().setValue(Header.ContentType).setString(contentType);
             }
+
+            // before the Content-Length header is set: an applied content encoding resets the content length
+            selectContentEncodings(response, firstPacket);
         }
 
         if (response.getContentLength() != -1) {
@@ -908,6 +975,65 @@ public class Http2ServerFilter extends Http2BaseFilter {
         if (!response.containsHeader(Header.Date)) {
             response.getHeaders().addValue(Header.Date).setBytes(HttpDateFormat.getCurrentDateBytes());
         }
+    }
+
+    private static boolean isEmptyLastContent(final HttpPacket packet) {
+        // the response is committed without a payload (see DefaultOutputSink), so there is nothing to encode
+        return HttpContent.isContent(packet) && ((HttpContent) packet).isLast() && !((HttpContent) packet).getContent().hasRemaining();
+    }
+
+    /**
+     * Selects the {@link ContentEncoding}s to apply to the response content the same way
+     * {@link org.glassfish.grizzly.http.HttpCodecFilter} does for HTTP/1.1, and adds them to the Content-Encoding header.
+     * The content itself is encoded by {@link DefaultOutputSink}. As HTTP/2 carries the content in DATA frames, whose end
+     * is marked by END_STREAM, no transfer coding is involved (RFC 9113, section 8.1).
+     */
+    private void selectContentEncodings(final HttpResponsePacket response, final HttpPacket firstPacket) {
+        if (firstPacket == null || response.isInterimResponse() || !response.isExpectContent()) {
+            // a server push response prepared ahead of being written, an interim response, or one without content
+            return;
+        }
+
+        final Method method = response.getRequest().getMethod();
+        if (Method.CONNECT.equals(method)) {
+            // a tunnel, not a representation: no content coding applies
+            return;
+        }
+
+        final boolean head = Method.HEAD.equals(method);
+        if (!head && isEmptyLastContent(firstPacket)) {
+            // committed without a payload (see DefaultOutputSink), so there is nothing to encode
+            return;
+        }
+
+        if (!setContentEncodingsOnSerializing(response, contentEncodings.getArray())) {
+            // selected before, along with the Content-Encoding header, or the content modifiers are ignored
+            return;
+        }
+
+        if (head) {
+            // A HEAD response gets the headers of the GET response (RFC 9110, section 9.3.2), as HttpServerFilter does
+            // for HTTP/1.1, but has no content to encode
+            response.setIgnoreContentModifiers(true);
+        }
+
+        final List<ContentEncoding> packetEncodings = response.getContentEncodings();
+        if (packetEncodings.isEmpty()) {
+            return;
+        }
+
+        final DataChunk contentEncodingDC = response.getHeaders().getValue(Header.ContentEncoding);
+        final StringBuilder value = new StringBuilder();
+        if (contentEncodingDC != null && !contentEncodingDC.isNull()) {
+            value.append(contentEncodingDC.toString());
+        }
+        for (ContentEncoding encoding : packetEncodings) {
+            if (!value.isEmpty()) {
+                value.append(',');
+            }
+            value.append(encoding.getName());
+        }
+        response.getHeaders().setValue(Header.ContentEncoding).setString(value.toString());
     }
 
     private void enableOpReadNow(final FilterChainContext ctx) {

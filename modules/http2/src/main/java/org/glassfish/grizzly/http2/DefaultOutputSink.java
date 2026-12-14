@@ -47,6 +47,7 @@ import org.glassfish.grizzly.http2.frames.ErrorCode;
 import org.glassfish.grizzly.http2.frames.HeadersFrame;
 import org.glassfish.grizzly.http2.frames.Http2Frame;
 import org.glassfish.grizzly.http2.frames.PushPromiseFrame;
+import org.glassfish.grizzly.http2.frames.RstStreamFrame;
 import org.glassfish.grizzly.http2.utils.ChunkedCompletionHandler;
 import org.glassfish.grizzly.memory.Buffers;
 
@@ -280,10 +281,28 @@ class DefaultOutputSink implements StreamOutputSink {
                 }
             }
 
+            // Encode the content ahead of the headers: an encoding failure then leaves the HPACK state untouched, and
+            // the compression doesn't run while holding the connection-wide deflater lock
+            MessageCloner<Buffer> dataCloner = messageCloner;
+            boolean encodedNothingYet = false;
+            Buffer content = httpContent != null ? httpContent.getContent() : null;
+            if (httpContent != null && !httpHeader.isIgnoreContentModifiers() && !httpHeader.getContentEncodings().isEmpty()) {
+                final Buffer source = content;
+                content = encodeContent(httpContent);
+                if (content != source) {
+                    // The encoded content is a buffer of the encodings' own, not the caller's one the cloner is
+                    // for: a cloner may well clone its source rather than the message passed in (OutputBuffer's
+                    // ByteArrayCloner does), which would replace the encoded data with the consumed source.
+                    dataCloner = null;
+                }
+                // the content encodings may keep buffering the data, leaving nothing to send yet
+                encodedNothingYet = !isLast && !content.hasRemaining();
+            }
+
             // If HTTP header hasn't been committed - commit it
             if (!httpHeader.isCommitted()) {
                 final boolean dontSendPayload = !httpHeader.isExpectContent()
-                    || (httpContent != null && httpContent.isLast() && !httpContent.getContent().hasRemaining());
+                    || (httpContent != null && httpContent.isLast() && !content.hasRemaining());
                 LOGGER.finest(() -> "Header not committed yet; dontSendPayload=" + dontSendPayload);
 
                 http2Session.getDeflaterLock().lock();
@@ -320,9 +339,21 @@ class DefaultOutputSink implements StreamOutputSink {
                 return null;
             }
 
+            if (encodedNothingYet) {
+                // the content encodings keep buffering the data: there is nothing to send yet
+                if (headerFrames != null) {
+                    unflushedWritesCounter.incrementAndGet();
+                    flushToConnectionOutputSink(headerFrames, completionHandler, messageCloner, false);
+                } else if (completionHandler != null) {
+                    completionHandler.completed(WriteResult.create(http2Session.getConnection(), httpPacket, null, 0));
+                }
+                LOGGER.finest("Nothing to send, the content encodings buffer the data.");
+                return null;
+            }
+
             http2Session.handlerFilter.onHttpContentEncoded(httpContent, ctx);
 
-            Buffer data = httpContent.getContent();
+            Buffer data = content;
             final int dataSize = data.remaining();
 
             unflushedWritesCounter.incrementAndGet();
@@ -337,8 +368,8 @@ class DefaultOutputSink implements StreamOutputSink {
             if (spaceReserved > spaceToReserve) {
                 // if the queue is not empty - the headers should have been sent
                 assert headerFrames == null;
-                if (messageCloner != null) {
-                    data = messageCloner.clone(http2Session.getConnection(), data);
+                if (dataCloner != null) {
+                    data = dataCloner.clone(http2Session.getConnection(), data);
                     isDataCloned = true;
                 }
 
@@ -372,8 +403,8 @@ class DefaultOutputSink implements StreamOutputSink {
                 outputQueueRecord = null;
             } else {
                 // if there is a chunk to store
-                if (!isDataCloned && messageCloner != null) {
-                    data = messageCloner.clone(http2Session.getConnection(), data);
+                if (!isDataCloned && dataCloner != null) {
+                    data = dataCloner.clone(http2Session.getConnection(), data);
                     isDataCloned = true;
                 }
 
@@ -396,7 +427,7 @@ class DefaultOutputSink implements StreamOutputSink {
                     outputQueueRecord.incChunksCounter();
                 }
                 flushToConnectionOutputSink(headerFrames, dataToSend, flushCompletionHandler,
-                        isDataCloned ? null : messageCloner, isLast && !isTrailer);
+                        isDataCloned ? null : dataCloner, isLast && !isTrailer);
             }
 
             LOGGER.finest("isLast=" + isLast + "; isTrailer=" + isTrailer);
@@ -413,6 +444,30 @@ class DefaultOutputSink implements StreamOutputSink {
         }
     }
 
+
+    /**
+     * Applies the content encodings selected for the outgoing HTTP header to the content. If an encoding fails, the
+     * stream is reset, as its content can't be sent, and an {@link IOException} is thrown.
+     *
+     * @return the encoded content, which is empty if an encoding hasn't produced any output yet
+     */
+    private Buffer encodeContent(final HttpContent httpContent) throws IOException {
+        try {
+            return http2Session.handlerFilter.encodeContent(http2Session.getConnection(), httpContent);
+        } catch (RuntimeException e) {
+            final IOException cause = new IOException("Failed to apply the content encodings to the stream " + stream.getId(), e);
+            // drops the writes waiting for the stream window, and fails the writes after this one; a stream closed
+            // meanwhile, e.g. by the peer's RST_STREAM, which mustn't be answered (RFC 9113, 5.4.2), isn't reset
+            if (stream.tryCloseWithReason(cause)) {
+                // the peer would otherwise wait for the rest of a response which will never come; written right away,
+                // as Http2BaseFilter.sendRstStream does, it may overtake DATA of the stream still waiting for the
+                // connection window
+                http2Session.getOutputSink()
+                        .writeDownStream(RstStreamFrame.builder().errorCode(ErrorCode.INTERNAL_ERROR).streamId(stream.getId()).build());
+            }
+            throw cause;
+        }
+    }
 
     private OutputQueueRecord createOutputQueueRecord(final Buffer data, final HttpContent httpContent,
         final FlushCompletionHandler flushCompletionHandler, boolean isLast, final boolean isZeroSizeData) {
