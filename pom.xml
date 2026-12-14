@@ -89,7 +89,7 @@
     </modules>
 
     <properties>
-        <java.version>21</java.version>
+        <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <servlet-version>6.1.0</servlet-version>
         <maven-plugin.version>1.0.0</maven-plugin.version>
@@ -126,7 +126,7 @@
             <dependency>
                 <groupId>org.mockito</groupId>
                 <artifactId>mockito-core</artifactId>
-                <version>5.23.0</version>
+                <version>5.25.0</version>
                 <scope>test</scope>
             </dependency>
         </dependencies>
@@ -158,13 +158,12 @@
                 <plugin>
                     <groupId>org.codehaus.mojo</groupId>
                     <artifactId>build-helper-maven-plugin</artifactId>
-                    <version>3.6.1</version>
+                    <version>3.9.0</version>
                 </plugin>
                 <plugin>
                     <artifactId>maven-compiler-plugin</artifactId>
-                    <version>3.15.0</version>
+                    <version>3.16.0</version>
                     <configuration>
-                        <release>${java.version}</release>
                         <compilerArgument>-Xlint:unchecked,deprecation,fallthrough,finally,cast,dep-ann,empty,overrides</compilerArgument>
                     </configuration>
                 </plugin>
@@ -196,7 +195,7 @@
                 </plugin>
                 <plugin>
                     <artifactId>maven-surefire-plugin</artifactId>
-                    <version>3.5.6</version>
+                    <version>3.7.0</version>
                     <configuration>
                         <reuseForks>false</reuseForks>
                         <useModulePath>false</useModulePath>
@@ -205,26 +204,26 @@
                 </plugin>
                 <plugin>
                     <artifactId>maven-surefire-report-plugin</artifactId>
-                    <version>3.5.6</version>
+                    <version>3.7.0</version>
                 </plugin>
                 <plugin>
                     <artifactId>maven-install-plugin</artifactId>
-                    <version>3.1.4</version>
+                    <version>3.2.0</version>
                 </plugin>
                 <plugin>
                     <artifactId>maven-deploy-plugin</artifactId>
-                    <version>3.1.4</version>
+                    <version>3.2.0</version>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.felix</groupId>
                     <artifactId>maven-bundle-plugin</artifactId>
-                    <version>6.0.2</version>
+                    <version>6.2.0</version>
                     <configuration>
                         <niceManifest>true</niceManifest>
                         <url>${project.url}</url>
                         <instructions>
                             <_noimportjava>true</_noimportjava>
-                            <_runee>JavaSE-${java.version}</_runee>
+                            <_runee>JavaSE-${maven.compiler.release}</_runee>
                             <Import-Package>
                                 !android.os,
                                 *,
@@ -248,7 +247,7 @@
                         <configuration>
                             <rules>
                                 <requireJavaVersion>
-                                    <version>[${java.version},)</version>
+                                    <version>[${maven.compiler.release},)</version>
                                 </requireJavaVersion>
                                 <requireMavenVersion>
                                     <version>3.9.16</version>
