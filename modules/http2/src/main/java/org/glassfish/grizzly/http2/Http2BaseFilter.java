@@ -34,6 +34,7 @@ import org.glassfish.grizzly.filterchain.NextAction;
 import org.glassfish.grizzly.filterchain.TransportFilter;
 import org.glassfish.grizzly.http.FixedLengthTransferEncoding;
 import org.glassfish.grizzly.http.HttpBaseFilter;
+import org.glassfish.grizzly.http.HttpCodecFilter;
 import org.glassfish.grizzly.http.HttpContent;
 import org.glassfish.grizzly.http.HttpContext;
 import org.glassfish.grizzly.http.HttpHeader;
@@ -62,6 +63,7 @@ import org.glassfish.grizzly.http2.frames.PushPromiseFrame;
 import org.glassfish.grizzly.http2.frames.RstStreamFrame;
 import org.glassfish.grizzly.http2.frames.SettingsFrame;
 import org.glassfish.grizzly.http2.frames.WindowUpdateFrame;
+import org.glassfish.grizzly.memory.Buffers;
 import org.glassfish.grizzly.threadpool.GrizzlyExecutorService;
 import org.glassfish.grizzly.threadpool.ThreadPoolConfig;
 import org.glassfish.grizzly.threadpool.Threads;
@@ -344,6 +346,26 @@ public abstract class Http2BaseFilter extends HttpBaseFilter {
      */
     @SuppressWarnings("unused")
     protected void onHttpContentParsed(final HttpContent content, final FilterChainContext ctx) {
+    }
+
+    /**
+     * Applies the content encodings selected for the outgoing HTTP header to the content, notifying the
+     * {@link org.glassfish.grizzly.http.HttpProbe}s of the {@link #getCodecFilter() HTTP codec filter} about it, as the
+     * codec filter does for HTTP/1.1. The given {@link HttpContent} is never recycled, as the caller goes on using it.
+     *
+     * @return the encoded content, which is empty if an encoding hasn't produced any output yet
+     */
+    Buffer encodeContent(final Connection connection, final HttpContent httpContent) {
+        final HttpContent encodedContent = encodeContent(getCodecFilter(), connection, httpContent, false);
+        return encodedContent == null ? Buffers.EMPTY_BUFFER : encodedContent.getContent();
+    }
+
+    /**
+     * @return the HTTP codec filter of the filter chain, whose {@link org.glassfish.grizzly.http.HttpProbe}s are
+     * notified about the HTTP/2 content encoding, or <code>null</code> if unknown
+     */
+    HttpCodecFilter getCodecFilter() {
+        return null;
     }
 
     /**

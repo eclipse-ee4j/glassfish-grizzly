@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2013, 2020 Oracle and/or its affiliates. All rights reserved.
  *
  * This program and the accompanying materials are made available under the
@@ -299,8 +300,10 @@ public final class CompressionConfig {
         case OFF:
             return false;
         default:
-            // Compress only since HTTP 1.1
-            if (org.glassfish.grizzly.http.Protocol.HTTP_1_1 != request.getProtocol()) {
+            // Compress only since HTTP 1.1: content codings are version independent HTTP semantics (RFC 9110), so
+            // HTTP/2 qualifies as well, while HTTP/1.0 and HTTP/0.9 do not
+            final Protocol protocol = request.getProtocol();
+            if (protocol != Protocol.HTTP_1_1 && protocol != Protocol.HTTP_2_0) {
                 return false;
             }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Contributors to the Eclipse Foundation.
+ * Copyright (c) 2025, 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2012, 2020 Oracle and/or its affiliates. All rights reserved.
  *
  * This program and the accompanying materials are made available under the
@@ -22,6 +22,7 @@ import java.util.logging.Logger;
 import org.glassfish.grizzly.Grizzly;
 import org.glassfish.grizzly.Transport;
 import org.glassfish.grizzly.filterchain.FilterChainBuilder;
+import org.glassfish.grizzly.http.ContentEncoding;
 import org.glassfish.grizzly.http.server.AddOn;
 import org.glassfish.grizzly.http.server.NetworkListener;
 import org.glassfish.grizzly.nio.transport.TCPNIOTransport;
@@ -89,6 +90,15 @@ public class Http2AddOn implements AddOn {
         final int codecFilterIdx = builder.indexOfType(org.glassfish.grizzly.http.HttpServerFilter.class);
         final Http2ServerFilter http2HandlerFilter = new Http2ServerFilter(http2Configuration);
         http2HandlerFilter.setLocalMaxFramePayloadSize(http2Configuration.getMaxFramePayloadSize());
+        if (codecFilterIdx != -1) {
+            // compress the HTTP/2 responses the way the HTTP/1.1 ones are
+            final org.glassfish.grizzly.http.HttpServerFilter codecFilter = (org.glassfish.grizzly.http.HttpServerFilter) builder.get(codecFilterIdx);
+            for (ContentEncoding contentEncoding : codecFilter.getContentEncodings()) {
+                http2HandlerFilter.addContentEncoding(contentEncoding);
+            }
+            // and notify the same probes about it
+            http2HandlerFilter.setCodecFilter(codecFilter);
+        }
         builder.add(codecFilterIdx + 1, http2HandlerFilter);
         return http2HandlerFilter;
     }
