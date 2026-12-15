@@ -187,7 +187,8 @@ public class Http2ServerFilter extends Http2BaseFilter {
 
     private final ArraySet<ContentEncoding> contentEncodings = new ArraySet<>(ContentEncoding.class);
 
-    // the HTTP codec filter of the filter chain, whose probes are notified about the content encoding
+    // the HTTP codec filter of the filter chain, whose probes are notified about the content encoding and decoding, and
+    // whose setting tells whether the codings decoded are removed from the Content-Encoding header of a request
     private HttpCodecFilter codecFilter;
 
     /**
@@ -199,7 +200,8 @@ public class Http2ServerFilter extends Http2BaseFilter {
     }
 
     /**
-     * Gets the {@link ContentEncoding}s, which may be applied to the HTTP/2 responses.
+     * Gets the {@link ContentEncoding}s, which may be applied to the HTTP/2 responses, or decode the content of the
+     * HTTP/2 requests.
      *
      * @return the registered {@link ContentEncoding}s
      * @since 5.0.4
@@ -209,8 +211,9 @@ public class Http2ServerFilter extends Http2BaseFilter {
     }
 
     /**
-     * Adds the {@link ContentEncoding}, which may be applied to the HTTP/2 responses. {@link Http2AddOn} registers the
-     * content encodings of the listener's HTTP codec filter, so the HTTP/2 responses are compressed according to the same
+     * Adds the {@link ContentEncoding}, which may be applied to the HTTP/2 responses, or decode the content of the HTTP/2
+     * requests. {@link Http2AddOn} registers the content encodings of the listener's HTTP codec filter, so the HTTP/2
+     * responses are compressed, and the HTTP/2 requests decompressed, according to the same
      * {@link org.glassfish.grizzly.http.CompressionConfig} as the HTTP/1.1 ones.
      *
      * @param contentEncoding the {@link ContentEncoding} to add
@@ -732,7 +735,6 @@ public class Http2ServerFilter extends Http2BaseFilter {
             return;
         }
         onHttpHeadersParsed(request, context);
-        request.getHeaders().mark();
 
         prepareIncomingRequest(stream, request);
 
@@ -747,7 +749,14 @@ public class Http2ServerFilter extends Http2BaseFilter {
         final boolean isExpectContent = request.isExpectContent();
         if (!isExpectContent) {
             stream.inputBuffer.terminate(IN_FIN_TERMINATION);
+        } else {
+            // decode the request content the way the HTTP/1.1 codec filter does
+            setContentEncodingsOnParsing(request, contentEncodings.getArray(),
+                    codecFilter != null && codecFilter.isRemoveHandledContentEncodingHeaders());
         }
+        // the trailers are the headers added after the mark: it's set once the handled content codings may have been
+        // removed, as removing a header moves the last one into its place and shrinks the count
+        request.getHeaders().mark();
 
         sendUpstream(http2Session, stream, request.httpContentBuilder().content(Buffers.EMPTY_BUFFER).last(!isExpectContent).build());
     }
