@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
@@ -44,7 +45,9 @@ public class UnhandledUpgradeTest {
 
     @Before
     public void before() throws Exception {
-        port = TestUtils.findAvailableTcpPort();
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
         httpServer = HttpServer.createSimpleServer(null, port);
         httpServer.getServerConfiguration().addHttpHandler(new HttpHandler() {
             @Override
