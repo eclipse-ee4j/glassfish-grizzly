@@ -361,6 +361,17 @@ public abstract class Http2BaseFilter extends HttpBaseFilter {
     }
 
     /**
+     * Applies the content encodings selected for the incoming HTTP header to the content, notifying the
+     * {@link org.glassfish.grizzly.http.HttpProbe}s of the {@link #getCodecFilter() HTTP codec filter} about it, as the
+     * codec filter does for HTTP/1.1.
+     *
+     * @return the decoded content, or <code>null</code> if an encoding hasn't produced any output yet
+     */
+    HttpContent decodeContent(final Connection connection, final HttpContent httpContent, final HttpCodecFilter.ContentParsingState parsingState) {
+        return decodeContent(getCodecFilter(), connection, httpContent, parsingState);
+    }
+
+    /**
      * @return the HTTP codec filter of the filter chain, whose {@link org.glassfish.grizzly.http.HttpProbe}s are
      * notified about the HTTP/2 content encoding, or <code>null</code> if unknown
      */

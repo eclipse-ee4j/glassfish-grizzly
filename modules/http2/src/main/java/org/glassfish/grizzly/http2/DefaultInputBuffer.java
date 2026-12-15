@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
  * Copyright (c) 2015, 2020 Oracle and/or its affiliates. All rights reserved.
  *
  * This program and the accompanying materials are made available under the
@@ -33,8 +34,10 @@ import org.glassfish.grizzly.Buffer;
 import org.glassfish.grizzly.Connection;
 import org.glassfish.grizzly.Grizzly;
 import org.glassfish.grizzly.http.HttpBrokenContent;
+import org.glassfish.grizzly.http.HttpCodecFilter;
 import org.glassfish.grizzly.http.HttpContent;
 import org.glassfish.grizzly.http.HttpHeader;
+import org.glassfish.grizzly.http2.Termination.TerminationType;
 import org.glassfish.grizzly.memory.Buffers;
 import org.glassfish.grizzly.memory.CompositeBuffer;
 
@@ -73,6 +76,9 @@ class DefaultInputBuffer implements StreamInputBuffer {
     private boolean expectInputSwitch;
 
     private long remainingContentLength = NULL_CONTENT_LENGTH;
+
+    // the input the content encodings have left undecoded, created along with the first content to decode
+    private HttpCodecFilter.ContentParsingState decodingState;
 
     DefaultInputBuffer(final Http2Stream stream) {
         this.stream = stream;
@@ -464,12 +470,45 @@ class DefaultInputBuffer implements StreamInputBuffer {
 
             inputHttpHeader.setExpectContent(!isFin);
             httpContent = HttpContent.builder(inputHttpHeader).content(payload).last(isFin).build();
+            if (payload.hasRemaining() && !inputHttpHeader.getContentEncodings().isEmpty()) {
+                return decodeContent(httpContent);
+            }
         } else {
             // create broken HttpContent
             httpContent = buildBrokenHttpContent(new EOFException(localTermination.getDescription()));
         }
 
         return httpContent;
+    }
+
+    /**
+     * Applies the content encodings selected for the input HTTP header to the content, as the HTTP/1.1 codec filter
+     * does. If the content can't be decoded, the rest of the input is discarded, and the reader gets the error.
+     */
+    private HttpContent decodeContent(final HttpContent httpContent) {
+        final HttpHeader inputHttpHeader = httpContent.getHttpHeader();
+        final boolean isLast = httpContent.isLast();
+        try {
+            if (decodingState == null) {
+                decodingState = new HttpCodecFilter.ContentParsingState();
+            }
+            final HttpContent decodedContent = http2Session.handlerFilter.decodeContent(http2Session.getConnection(), httpContent, decodingState);
+            if (decodedContent != null) {
+                return decodedContent;
+            }
+            // an encoding hasn't produced any output yet
+            return HttpContent.builder(inputHttpHeader).content(Buffers.EMPTY_BUFFER).last(isLast).build();
+        } catch (RuntimeException e) {
+            final IOException cause = new IOException("Failed to decode the content of the stream " + stream.getId(), e);
+            if (LOGGER.isLoggable(Level.FINE)) {
+                LOGGER.log(Level.FINE, cause.getMessage(), e);
+            }
+            // the input is closed already, so terminate() doesn't offer the termination to the input queue, which
+            // would pass it upstream from within this call
+            inputClosed.set(true);
+            terminate(new Termination(TerminationType.LOCAL_CLOSE, cause.getMessage(), false));
+            return buildBrokenHttpContent(cause);
+        }
     }
 
     private HttpContent buildBrokenHttpContent(final Throwable t) {
