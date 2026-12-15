@@ -492,7 +492,7 @@ class DefaultInputBuffer implements StreamInputBuffer {
             if (decodingState == null) {
                 decodingState = new HttpCodecFilter.ContentParsingState();
             }
-            final HttpContent decodedContent = http2Session.handlerFilter.decodeContent(http2Session.getConnection(), httpContent, decodingState);
+            final HttpContent decodedContent = http2Session.handlerFilter.decodeContent(http2Session, httpContent, decodingState);
             if (decodedContent != null) {
                 return decodedContent;
             }

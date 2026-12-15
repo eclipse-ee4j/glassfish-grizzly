@@ -235,7 +235,7 @@ public class Http2ServerFilter extends Http2BaseFilter {
     }
 
     @Override
-    HttpCodecFilter getCodecFilter() {
+    HttpCodecFilter getCodecFilter(final Http2Session http2Session) {
         return codecFilter;
     }
 
@@ -986,11 +986,6 @@ public class Http2ServerFilter extends Http2BaseFilter {
         }
     }
 
-    private static boolean isEmptyLastContent(final HttpPacket packet) {
-        // the response is committed without a payload (see DefaultOutputSink), so there is nothing to encode
-        return HttpContent.isContent(packet) && ((HttpContent) packet).isLast() && !((HttpContent) packet).getContent().hasRemaining();
-    }
-
     /**
      * Selects the {@link ContentEncoding}s to apply to the response content the same way
      * {@link org.glassfish.grizzly.http.HttpCodecFilter} does for HTTP/1.1, and adds them to the Content-Encoding header.
@@ -1026,23 +1021,7 @@ public class Http2ServerFilter extends Http2BaseFilter {
             response.setIgnoreContentModifiers(true);
         }
 
-        final List<ContentEncoding> packetEncodings = response.getContentEncodings();
-        if (packetEncodings.isEmpty()) {
-            return;
-        }
-
-        final DataChunk contentEncodingDC = response.getHeaders().getValue(Header.ContentEncoding);
-        final StringBuilder value = new StringBuilder();
-        if (contentEncodingDC != null && !contentEncodingDC.isNull()) {
-            value.append(contentEncodingDC.toString());
-        }
-        for (ContentEncoding encoding : packetEncodings) {
-            if (!value.isEmpty()) {
-                value.append(',');
-            }
-            value.append(encoding.getName());
-        }
-        response.getHeaders().setValue(Header.ContentEncoding).setString(value.toString());
+        addSelectedContentEncodingsToHeader(response);
     }
 
     private void enableOpReadNow(final FilterChainContext ctx) {
