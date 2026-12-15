@@ -45,6 +45,7 @@ import org.glassfish.grizzly.ProcessorExecutor;
 import org.glassfish.grizzly.WriteResult;
 import org.glassfish.grizzly.filterchain.FilterChain;
 import org.glassfish.grizzly.filterchain.FilterChainContext;
+import org.glassfish.grizzly.http.HttpClientFilter;
 import org.glassfish.grizzly.http.HttpContent;
 import org.glassfish.grizzly.http.HttpContext;
 import org.glassfish.grizzly.http.HttpHeader;
@@ -178,6 +179,10 @@ public class Http2Session {
 
     final Http2BaseFilter handlerFilter;
 
+    // the HTTP codec filter of the client's filter chain, whose content encodings, probes and settings apply to the
+    // HTTP/2 streams too, or null on the server side, or if there is none
+    final HttpClientFilter clientCodecFilter;
+
     private final int localMaxFramePayloadSize;
     private int peerMaxFramePayloadSize = getSpecDefaultFramePayloadSize();
 
@@ -195,6 +200,8 @@ public class Http2Session {
         }
         this.isServer = isServer;
         this.handlerFilter = handlerFilter;
+        final int clientCodecIdx = isServer ? -1 : chain.indexOfType(HttpClientFilter.class);
+        clientCodecFilter = clientCodecIdx != -1 ? (HttpClientFilter) chain.get(clientCodecIdx) : null;
 
         this.http2Configuration = handlerFilter.getConfiguration();
 
@@ -864,6 +871,8 @@ public class Http2Session {
     protected void sendClientPreface() {
         // send preface (PRI * ....)
         final HttpRequestPacket request = HttpRequestPacket.builder().method(Method.PRI).uri("*").protocol(Protocol.HTTP_2_0).build();
+        // the HTTP codec filter writes the preface as is: it's no representation a content encoding may apply to
+        request.setIgnoreContentModifiers(true);
 
         final Buffer priPayload = Buffers.wrap(connection.getMemoryManager(), PRI_PAYLOAD);
 

@@ -351,7 +351,7 @@ public class Http2CompressionTest extends AbstractHttp2Test {
     public void responseIsCompressedWithinSmallFlowControlWindow() throws Exception {
         // the encoded DATA has to be queued and split to fit the client's window
         final ClientHandler smallWindowHandler = new ClientHandler();
-        final FilterChain clientChain = FilterChainBuilder.stateless().add(new TransportFilter()).add(new HttpClientFilter())
+        final FilterChain clientChain = FilterChainBuilder.stateless().add(new TransportFilter()).add(rawContentHttpClientFilter())
                 .add(new Http2ClientFilter(Http2Configuration.builder().priorKnowledge(true).initialWindowSize(1024).build()))
                 .add(smallWindowHandler).build();
         final Connection<?> smallWindow = TCPNIOConnectorHandler.builder(httpServer.getListener("grizzly").getTransport()).processor(clientChain)
@@ -538,9 +538,23 @@ public class Http2CompressionTest extends AbstractHttp2Test {
     // -------------------------------------------------------- Private Methods
 
     private Connection<?> connect(final boolean priorKnowledge, final ClientHandler handler) throws Exception {
-        final FilterChain clientChain = createClientFilterChainAsBuilder(false, priorKnowledge, handler).build();
+        final FilterChainBuilder builder = createClientFilterChainAsBuilder(false, priorKnowledge, handler);
+        builder.set(builder.indexOfType(HttpClientFilter.class), rawContentHttpClientFilter());
+        final FilterChain clientChain = builder.build();
         return TCPNIOConnectorHandler.builder(httpServer.getListener("grizzly").getTransport()).processor(clientChain).build()
                 .connect("localhost", port).get(10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * @return a client HTTP codec filter without content encodings, so the client gets the content the way the server
+     * has sent it
+     */
+    private static HttpClientFilter rawContentHttpClientFilter() {
+        final HttpClientFilter httpClientFilter = new HttpClientFilter();
+        for (final ContentEncoding contentEncoding : httpClientFilter.getContentEncodings()) {
+            httpClientFilter.removeContentEncoding(contentEncoding);
+        }
+        return httpClientFilter;
     }
 
     private Result get(final String uri, final String acceptEncoding) throws Exception {

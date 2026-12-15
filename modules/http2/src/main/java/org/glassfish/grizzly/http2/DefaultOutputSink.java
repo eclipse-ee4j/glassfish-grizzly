@@ -453,7 +453,7 @@ class DefaultOutputSink implements StreamOutputSink {
      */
     private Buffer encodeContent(final HttpContent httpContent) throws IOException {
         try {
-            return http2Session.handlerFilter.encodeContent(http2Session.getConnection(), httpContent);
+            return http2Session.handlerFilter.encodeContent(http2Session, httpContent);
         } catch (RuntimeException e) {
             final IOException cause = new IOException("Failed to apply the content encodings to the stream " + stream.getId(), e);
             // drops the writes waiting for the stream window, and fails the writes after this one; a stream closed

@@ -1437,50 +1437,12 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
             }
         }
 
-        final Connection connection = ctx.getConnection();
-
-        final MemoryManager memoryManager = connection.getMemoryManager();
-        final HttpHeader httpHeader = httpContent.getHttpHeader();
-        final ContentParsingState parsingState = ((HttpPacketParsing) httpHeader).getContentParsingState();
-        final List<ContentEncoding> encodings = httpHeader.getContentEncodings(true);
-
-        final int encodingsNum = encodings.size();
-        for (int i = 0; i < encodingsNum; i++) {
-            final ContentEncoding encoding = encodings.get(i);
-
-            HttpProbeNotifier.notifyContentEncodingParse(this, connection, httpHeader, httpContent.getContent(), encoding);
-
-            // Check if there is a remainder buffer left from the last decoding
-            final Buffer oldRemainder = parsingState.removeContentDecodingRemainder(i);
-            if (oldRemainder != null) {
-                // If yes - append the remainder and the new buffer
-                final Buffer newChunk = httpContent.getContent();
-                httpContent.setContent(Buffers.appendBuffers(memoryManager, oldRemainder, newChunk));
-            }
-
-            // Decode
-            final ParsingResult result = encoding.decode(connection, httpContent);
-
-            // Check if there is remainder left after decoding
-            final Buffer newRemainder = result.getRemainderBuffer();
-            if (newRemainder != null) {
-                // If yes - save it
-                parsingState.setContentDecodingRemainder(i, newRemainder);
-            }
-
-            final HttpContent decodedContent = result.getHttpContent();
-
-            result.recycle();
-
-            if (decodedContent == null) {
-                httpContent.recycle();
-                return null;
-            }
-
-            HttpProbeNotifier.notifyContentEncodingParseResult(this, connection, httpHeader, decodedContent.getContent(), encoding);
-
-            httpContent = decodedContent;
+        final ContentParsingState parsingState = ((HttpPacketParsing) httpContent.getHttpHeader()).getContentParsingState();
+        httpContent = decodeContent(this, ctx.getConnection(), httpContent, parsingState);
+        if (httpContent == null) {
+            return null;
         }
+
         onHttpContentParsed(httpContent, ctx);
         return httpContent;
     }
@@ -1798,65 +1760,11 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
     }
 
     final void setContentEncodingsOnParsing(final HttpHeader httpHeader) {
-        if (httpHeader.isIgnoreContentModifiers()) {
-            // ignore the content encoding
-            return;
-        }
-
-        final DataChunk bc = httpHeader.getHeaders().getValue(Header.ContentEncoding);
-
-        if (bc != null) {
-            final List<ContentEncoding> encodings = httpHeader.getContentEncodings(true);
-            int currentIdx = 0;
-
-            int commaIdx;
-            int endMatchDecoded = -1;
-            do {
-                commaIdx = bc.indexOf(',', currentIdx);
-                int endMatch = commaIdx >= 0 ? commaIdx : bc.getLength();
-                final ContentEncoding ce = lookupContentEncoding(bc, currentIdx);
-                if (ce != null && ce.wantDecode(httpHeader)) {
-                    endMatchDecoded = endMatch;
-                    encodings.add(0, ce);
-                } else {
-                    // if encoding was not found or doesn't want to decode -
-                    // following could not be applied
-                    break;
-                }
-                currentIdx = commaIdx + 1;
-            } while (commaIdx >= 0);
-
-            if (removeHandledContentEncodingHeaders) {
-                if (endMatchDecoded < bc.getLength()) {
-                    endMatchDecoded += 1;
-                }
-                bc.setStart(bc.getStart() + endMatchDecoded);
-                if (bc.getLength() != 0) {
-                    bc.trimLeft();
-                }
-                if (bc.getLength() == 0) {
-                    httpHeader.getHeaders().removeHeader(Header.ContentEncoding);
-                }
-            }
-        }
+        setContentEncodingsOnParsing(httpHeader, contentEncodings.getArray(), removeHandledContentEncodingHeaders);
     }
 
     final void setContentEncodingsOnSerializing(final HttpHeader httpHeader) {
         setContentEncodingsOnSerializing(httpHeader, contentEncodings.getArray());
-    }
-
-    private ContentEncoding lookupContentEncoding(final DataChunk bc, final int startIdx) {
-        final ContentEncoding[] encodings = contentEncodings.getArray();
-
-        if (encodings != null) {
-            for (ContentEncoding encoding : encodings) {
-                if (lookupAlias(encoding, bc, startIdx)) {
-                    return encoding;
-                }
-            }
-        }
-
-        return null;
     }
 
     private ParsingResult parseWithTransferEncoding(final FilterChainContext ctx, final HttpHeader httpHeader, final Buffer input) {
@@ -2047,7 +1955,7 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
 //            Arrays.fill(contentDecodingRemainders, null);
         }
 
-        private Buffer removeContentDecodingRemainder(final int i) {
+        Buffer removeContentDecodingRemainder(final int i) {
             if (contentDecodingRemainders == null || i >= contentDecodingRemainders.length) {
                 return null;
             }
@@ -2057,7 +1965,7 @@ public abstract class HttpCodecFilter extends HttpBaseFilter implements Monitori
             return remainder;
         }
 
-        private void setContentDecodingRemainder(final int i, final Buffer remainder) {
+        void setContentDecodingRemainder(final int i, final Buffer remainder) {
             if (contentDecodingRemainders == null) {
                 contentDecodingRemainders = new Buffer[i + 1];
             } else if (i >= contentDecodingRemainders.length) {

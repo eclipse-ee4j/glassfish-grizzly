@@ -41,6 +41,8 @@ import org.glassfish.grizzly.filterchain.FilterChainContext;
 import org.glassfish.grizzly.filterchain.FilterChainContext.TransportContext;
 import org.glassfish.grizzly.filterchain.FilterChainEvent;
 import org.glassfish.grizzly.filterchain.NextAction;
+import org.glassfish.grizzly.http.HttpClientFilter;
+import org.glassfish.grizzly.http.HttpCodecFilter;
 import org.glassfish.grizzly.http.HttpContent;
 import org.glassfish.grizzly.http.HttpContext;
 import org.glassfish.grizzly.http.HttpEvents;
@@ -68,6 +70,10 @@ import org.glassfish.grizzly.npn.AlpnClientNegotiator;
 import org.glassfish.grizzly.ssl.SSLFilter;
 
 /**
+ * The client side HTTP/2 filter. The content encodings of the {@link HttpClientFilter} of the filter chain apply to the
+ * HTTP/2 streams too, the way they do to HTTP/1.1: the response content is decoded, and the request content encoded,
+ * according to the same {@link org.glassfish.grizzly.http.ContentEncoding}s, with its
+ * {@link org.glassfish.grizzly.http.HttpProbe}s notified about it.
  *
  * @author oleksiys
  */
@@ -311,6 +317,8 @@ public class Http2ClientFilter extends Http2BaseFilter {
         final HttpRequestPacket request = (HttpRequestPacket) httpHeader;
 
         if (!request.isCommitted()) {
+            // before the Content-Length header is set, as an applied content encoding resets the content length
+            selectContentEncodings(http2Session.clientCodecFilter, request, entireHttpPacket);
             prepareOutgoingRequest(request);
         }
 
@@ -363,6 +371,11 @@ public class Http2ClientFilter extends Http2BaseFilter {
     protected Http2Session createClientHttp2Session(final Connection connection) {
 
         return createHttp2Session(connection, false);
+    }
+
+    @Override
+    HttpCodecFilter getCodecFilter(final Http2Session http2Session) {
+        return http2Session.clientCodecFilter;
     }
 
     protected AlpnClientNegotiator getClientAlpnNegotiator() {
@@ -546,6 +559,11 @@ public class Http2ClientFilter extends Http2BaseFilter {
                 stream.inputBuffer.terminate(IN_FIN_TERMINATION);
             }
             onHttpHeadersParsed(response, context);
+            if (!isEOS) {
+                selectContentDecodings(http2Session.clientCodecFilter, request, response);
+            }
+            // the trailers are the headers added after the mark: it's set once the handled content codings may have been
+            // removed, as removing a header moves the last one into its place and shrinks the count
             response.getHeaders().mark();
             final HttpContent content = response.httpContentBuilder().content(Buffers.EMPTY_BUFFER).last(isEOS).build();
             if (isEOS) {
@@ -573,6 +591,44 @@ public class Http2ClientFilter extends Http2BaseFilter {
         }
 
         sendUpstream(http2Session, stream, trailer);
+    }
+
+    /**
+     * Selects the {@link org.glassfish.grizzly.http.ContentEncoding}s to apply to the request content the same way the
+     * {@link HttpClientFilter} does for HTTP/1.1, and adds them to the Content-Encoding header. The content itself is
+     * encoded by {@link DefaultOutputSink}.
+     */
+    private static void selectContentEncodings(final HttpClientFilter codec, final HttpRequestPacket request, final HttpPacket firstPacket) {
+        if (codec == null || !request.isExpectContent() || Method.CONNECT.equals(request.getMethod()) || isEmptyLastContent(firstPacket)) {
+            // no content to encode, or a tunnel, which isn't a representation
+            return;
+        }
+
+        if (!setContentEncodingsOnSerializing(request, codec.getContentEncodings()) || request.getContentEncodings().isEmpty()) {
+            return;
+        }
+
+        // the length of the encoded content isn't known ahead, and the DATA frames don't need it
+        request.setContentLength(-1);
+        addSelectedContentEncodingsToHeader(request);
+    }
+
+    /**
+     * Selects the {@link org.glassfish.grizzly.http.ContentEncoding}s to decode the response content with the same way
+     * the {@link HttpClientFilter} does for HTTP/1.1. The content itself is decoded by {@link DefaultInputBuffer}.
+     */
+    private static void selectContentDecodings(final HttpClientFilter codec, final HttpRequestPacket request, final HttpResponsePacket response) {
+        if (codec == null || response.getHeaders().getValue(Header.ContentEncoding) == null) {
+            return;
+        }
+
+        final int statusCode = response.getStatus();
+        if (statusCode == 204 || statusCode == 205 || statusCode == 304 || request.isHeadRequest()) {
+            // no content, as HttpClientFilter decides for HTTP/1.1
+            return;
+        }
+
+        setContentEncodingsOnParsing(response, codec.getContentEncodings(), codec.isRemoveHandledContentEncodingHeaders());
     }
 
     private static boolean isInterimResponse(final HttpResponsePacket response) {

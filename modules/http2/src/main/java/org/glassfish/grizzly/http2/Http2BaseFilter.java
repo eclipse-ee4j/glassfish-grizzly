@@ -32,6 +32,7 @@ import org.glassfish.grizzly.filterchain.FilterChainContext.TransportContext;
 import org.glassfish.grizzly.filterchain.FilterChainEvent;
 import org.glassfish.grizzly.filterchain.NextAction;
 import org.glassfish.grizzly.filterchain.TransportFilter;
+import org.glassfish.grizzly.http.ContentEncoding;
 import org.glassfish.grizzly.http.FixedLengthTransferEncoding;
 import org.glassfish.grizzly.http.HttpBaseFilter;
 import org.glassfish.grizzly.http.HttpCodecFilter;
@@ -350,21 +351,66 @@ public abstract class Http2BaseFilter extends HttpBaseFilter {
 
     /**
      * Applies the content encodings selected for the outgoing HTTP header to the content, notifying the
-     * {@link org.glassfish.grizzly.http.HttpProbe}s of the {@link #getCodecFilter() HTTP codec filter} about it, as the
-     * codec filter does for HTTP/1.1. The given {@link HttpContent} is never recycled, as the caller goes on using it.
+     * {@link org.glassfish.grizzly.http.HttpProbe}s of the {@link #getCodecFilter(Http2Session) HTTP codec filter} about it,
+     * as the codec filter does for HTTP/1.1. The given {@link HttpContent} is never recycled, as the caller goes on using
+     * it.
      *
      * @return the encoded content, which is empty if an encoding hasn't produced any output yet
      */
-    Buffer encodeContent(final Connection connection, final HttpContent httpContent) {
-        final HttpContent encodedContent = encodeContent(getCodecFilter(), connection, httpContent, false);
+    Buffer encodeContent(final Http2Session http2Session, final HttpContent httpContent) {
+        final HttpContent encodedContent = encodeContent(getCodecFilter(http2Session), http2Session.getConnection(), httpContent, false);
         return encodedContent == null ? Buffers.EMPTY_BUFFER : encodedContent.getContent();
     }
 
     /**
+     * Applies the content encodings selected for the incoming HTTP header to the content, notifying the
+     * {@link org.glassfish.grizzly.http.HttpProbe}s of the {@link #getCodecFilter(Http2Session) HTTP codec filter} about it,
+     * as the codec filter does for HTTP/1.1.
+     *
+     * @return the decoded content, or <code>null</code> if an encoding hasn't produced any output yet
+     */
+    HttpContent decodeContent(final Http2Session http2Session, final HttpContent httpContent, final HttpCodecFilter.ContentParsingState parsingState) {
+        return decodeContent(getCodecFilter(http2Session), http2Session.getConnection(), httpContent, parsingState);
+    }
+
+    /**
+     * @return whether the packet is the last content of a message and has no payload: a message committed with it has
+     * no content to encode (see {@link DefaultOutputSink})
+     */
+    static boolean isEmptyLastContent(final HttpPacket packet) {
+        return HttpContent.isContent(packet) && ((HttpContent) packet).isLast() && !((HttpContent) packet).getContent().hasRemaining();
+    }
+
+    /**
+     * Adds the content encodings selected for the outgoing HTTP header to its Content-Encoding header, after the codings
+     * listed there already. The content itself is encoded by {@link DefaultOutputSink}.
+     */
+    static void addSelectedContentEncodingsToHeader(final HttpHeader httpHeader) {
+        final List<ContentEncoding> packetEncodings = httpHeader.getContentEncodings();
+        if (packetEncodings.isEmpty()) {
+            return;
+        }
+
+        final DataChunk contentEncodingDC = httpHeader.getHeaders().getValue(Header.ContentEncoding);
+        final StringBuilder value = new StringBuilder();
+        if (contentEncodingDC != null && !contentEncodingDC.isNull()) {
+            value.append(contentEncodingDC.toString());
+        }
+        for (final ContentEncoding encoding : packetEncodings) {
+            if (!value.isEmpty()) {
+                value.append(',');
+            }
+            value.append(encoding.getName());
+        }
+        httpHeader.getHeaders().setValue(Header.ContentEncoding).setString(value.toString());
+    }
+
+    /**
+     * @param http2Session the {@link Http2Session} the content encoding applies to
      * @return the HTTP codec filter of the filter chain, whose {@link org.glassfish.grizzly.http.HttpProbe}s are
      * notified about the HTTP/2 content encoding, or <code>null</code> if unknown
      */
-    HttpCodecFilter getCodecFilter() {
+    HttpCodecFilter getCodecFilter(final Http2Session http2Session) {
         return null;
     }
 
