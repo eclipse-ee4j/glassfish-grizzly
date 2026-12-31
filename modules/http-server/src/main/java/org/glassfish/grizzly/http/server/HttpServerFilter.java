@@ -205,7 +205,9 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
                 try {
                     ctx.setMessage(handlerResponse);
 
-                    if (shuttingDown.get()) { // if we're in the shutting down phase - serve shutdown page and exit
+                    if (shuttingDown.get() && !request.getProcessingState().isDeferred()) {
+                        // if we're in the shutting down phase - serve shutdown page and exit, unless the request had been
+                        // accepted before and only had to wait
                         handlerResponse.getResponse().getProcessingState().setError(true);
                         HtmlHelper.setErrorAndSendErrorPage(handlerRequest, handlerResponse, config.getDefaultErrorPageGenerator(), 503,
                                 HttpStatus.SERVICE_UNAVAILABLE_503.getReasonPhrase(), "The server is being shutting down...", null);

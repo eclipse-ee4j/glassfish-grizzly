@@ -26,6 +26,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
@@ -43,6 +45,7 @@ import org.glassfish.grizzly.http.HttpHeader;
 import org.glassfish.grizzly.http.HttpPacket;
 import org.glassfish.grizzly.http.HttpResponsePacket;
 import org.glassfish.grizzly.http.HttpTrailer;
+import org.glassfish.grizzly.http2.Termination.TerminationType;
 import org.glassfish.grizzly.http2.frames.ErrorCode;
 import org.glassfish.grizzly.http2.frames.HeadersFrame;
 import org.glassfish.grizzly.http2.frames.Http2Frame;
@@ -83,7 +86,7 @@ class DefaultOutputSink implements StreamOutputSink {
     // true, if last output frame has been queued
     private volatile boolean isLastFrameQueued;
     // not null if last output frame has been sent or forcibly terminated
-    private Termination terminationFlag;
+    private volatile Termination terminationFlag;
     // the cause the stream has been closed with, if any, when the output sink has been forcibly terminated
     private IOException terminationCause;
 
@@ -99,6 +102,11 @@ class DefaultOutputSink implements StreamOutputSink {
     // flush handlers queue
     private BundleQueue<CompletionHandler<Http2Stream>> flushHandlersQueue;
 
+    // the handlers of this stream which wait for the session sink, see notifyWritePossible()
+    private final Queue<SessionWriteHandler> sessionWriteHandlers = new ConcurrentLinkedQueue<>();
+    // set once nothing of this stream is going to be sent any more, other than by a regular end of the stream
+    private volatile boolean isAborted;
+
     DefaultOutputSink(final Http2Stream stream) {
         this.stream = stream;
         http2Session = stream.getHttp2Session();
@@ -107,6 +115,9 @@ class DefaultOutputSink implements StreamOutputSink {
 
     @Override
     public boolean canWrite() {
+        if (isCompletelySent()) {
+            return true;
+        }
         return outputQueue.size() < MAX_OUTPUT_QUEUE_SIZE && http2Session.getOutputSink().canWrite();
     }
 
@@ -114,7 +125,20 @@ class DefaultOutputSink implements StreamOutputSink {
     public void notifyWritePossible(final WriteHandler writeHandler) {
         // data sent within the stream window goes straight to the session sink, so a backlog there has to block too
         if (outputQueue.size() < MAX_OUTPUT_QUEUE_SIZE) {
-            http2Session.getOutputSink().notifyCanWrite(writeHandler);
+            // The peer may never open the connection window: the handler must not wait for it longer than the stream lives.
+            final SessionWriteHandler sessionWriteHandler = new SessionWriteHandler(writeHandler);
+            sessionWriteHandlers.add(sessionWriteHandler);
+            if (isAborted) {
+                failSessionWriteHandlers();
+            } else if (isCompletelySent()) {
+                releaseSessionWriteHandlers();
+            } else {
+                http2Session.getOutputSink().notifyCanWrite(sessionWriteHandler);
+                if (isAborted || isCompletelySent()) {
+                    // it may have been registered after it had been notified
+                    http2Session.getOutputSink().forgetCanWrite(sessionWriteHandler);
+                }
+            }
         } else {
             outputQueue.notifyWritePossible(writeHandler, MAX_OUTPUT_QUEUE_SIZE);
         }
@@ -611,10 +635,51 @@ class DefaultOutputSink implements StreamOutputSink {
 
     /**
      * Unlike {@link #close()} this method forces the output sink termination by setting termination flag and canceling all
-     * the pending writes.
+     * the pending writes. Unless it is the regular end of the stream, it also fails the handlers which wait for the
+     * connection, even if the output sink has been terminated before: the end of the stream may still be queued there.
      */
     @Override
-    public synchronized void terminate(final Termination terminationFlag) {
+    public void terminate(final Termination terminationFlag) {
+        terminate0(terminationFlag);
+
+        // not under the lock of this sink: the handlers may call the application
+        if (terminationFlag.getType() != TerminationType.FIN) {
+            isAborted = true;
+            failSessionWriteHandlers();
+        } else if (isCompletelySent()) {
+            releaseSessionWriteHandlers();
+        }
+    }
+
+    /**
+     * @return <tt>true</tt> once the stream has ended regularly, and nothing of it is waiting for the connection any more:
+     * there is no reason to wait until the data of other streams has been sent
+     */
+    private boolean isCompletelySent() {
+        final Termination termination = terminationFlag;
+        return termination != null && termination.getType() == TerminationType.FIN && unflushedWritesCounter.get() <= 0;
+    }
+
+    /**
+     * Has to be called whenever {@link #isCompletelySent()} may have become <tt>true</tt>.
+     */
+    private void releaseSessionWriteHandlers() {
+        SessionWriteHandler handler;
+        while ((handler = sessionWriteHandlers.peek()) != null) {
+            http2Session.getOutputSink().forgetCanWrite(handler);
+            handler.onWritePossible();
+        }
+    }
+
+    private void failSessionWriteHandlers() {
+        SessionWriteHandler handler;
+        while ((handler = sessionWriteHandlers.peek()) != null) {
+            http2Session.getOutputSink().forgetCanWrite(handler);
+            handler.onError(new IOException("The stream is closed", stream.getCloseCause()));
+        }
+    }
+
+    private synchronized void terminate0(final Termination terminationFlag) {
         if (!isTerminated()) {
             // fail the pending writes and the writes after the termination with the cause the stream was closed with, if any
             final IOException cause = stream.getCloseCause();
@@ -749,8 +814,8 @@ class DefaultOutputSink implements StreamOutputSink {
                     }
                 }
             }
-            flushToConnectionOutputSink(trailerFrames, completionHandler, null, true);
             unflushedWritesCounter.incrementAndGet();
+            flushToConnectionOutputSink(trailerFrames, completionHandler, null, true);
         } catch (IOException ex) {
             LOGGER.log(WARNING, "Error sending trailers.", ex);
         } finally {
@@ -835,6 +900,36 @@ class DefaultOutputSink implements StreamOutputSink {
     }
 
     /**
+     * Waits for the session sink on behalf of a handler of this stream, and passes on the first notification only: either
+     * from the session sink, or about the end of the stream.
+     */
+    private final class SessionWriteHandler implements WriteHandler {
+        private final WriteHandler handler;
+
+        SessionWriteHandler(final WriteHandler handler) {
+            this.handler = handler;
+        }
+
+        @Override
+        public void onWritePossible() {
+            if (sessionWriteHandlers.remove(this)) {
+                try {
+                    handler.onWritePossible();
+                } catch (Throwable t) {
+                    handler.onError(t);
+                }
+            }
+        }
+
+        @Override
+        public void onError(final Throwable t) {
+            if (sessionWriteHandlers.remove(this)) {
+                handler.onError(t);
+            }
+        }
+    }
+
+    /**
      * Flush {@link CompletionHandler}, which will be passed on each {@link Http2Stream} write to make sure
      * the data reached the wires.
      *
@@ -854,6 +949,16 @@ class DefaultOutputSink implements StreamOutputSink {
          */
         @Override
         protected void done0() {
+            try {
+                notifyFlushHandlers();
+            } finally {
+                if (isCompletelySent()) {
+                    releaseSessionWriteHandlers();
+                }
+            }
+        }
+
+        private void notifyFlushHandlers() {
             synchronized (flushHandlersSync) { // synchronize with flush()
                 unflushedWritesCounter.decrementAndGet();
                 if (flushHandlersQueue == null || !flushHandlersQueue.nextBundle()) {

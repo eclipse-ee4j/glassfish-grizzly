@@ -19,6 +19,7 @@
 package org.glassfish.grizzly.http2;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -52,6 +53,7 @@ import org.glassfish.grizzly.http.HttpPacket;
 import org.glassfish.grizzly.http.HttpRequestPacket;
 import org.glassfish.grizzly.http.HttpResponsePacket;
 import org.glassfish.grizzly.http.Method;
+import org.glassfish.grizzly.http.ProcessingState;
 import org.glassfish.grizzly.http.Protocol;
 import org.glassfish.grizzly.http.util.MimeHeaders;
 import org.glassfish.grizzly.http2.frames.ContinuationFrame;
@@ -111,6 +113,16 @@ public class Http2Session {
     // streams which are still registered, but no longer count toward the local concurrent streams limit,
     // see onSendEndOfStream(Http2Stream); guarded by sessionLock
     private int closingStreamsCount;
+    // streams initiated by the peer which count toward the local concurrent streams limit: registered, and neither
+    // closing (see onSendEndOfStream(Http2Stream)) nor deregistered. Streams initiated by this side (e.g. pushed ones)
+    // count toward the peer's limit, not the local one (RFC 9113, section 5.1.2); guarded by sessionLock
+    private int activePeerStreamsCount;
+    // requests passed to the processing chain whose processing hasn't finished yet, whether their stream is still open or
+    // has been reset in the meantime, see startProcessing(Http2Stream, HttpContent); guarded by sessionLock
+    private int requestsInProgress;
+    // requests of open streams waiting for requestsInProgress to drop below the local concurrent streams limit, in the
+    // order they arrived; guarded by sessionLock
+    private final ArrayDeque<Http2Stream> deferredRequests = new ArrayDeque<>();
 
     private final TreeMap<Integer, Http2Stream> streamsMap = new TreeMap<>();
 
@@ -1097,7 +1109,10 @@ public class Http2Session {
                 throw new Http2SessionException(ErrorCode.PROTOCOL_ERROR);
             }
 
-            if (concurrentStreamsCount.get() - closingStreamsCount >= getLocalMaxConcurrentStreams()) {
+            if (activePeerStreamsCount >= getLocalMaxConcurrentStreams()) {
+                // Reset streams are not counted, the peer considers them closed (the requests still being processed for them
+                // are bounded by startProcessing). Nor are the streams this endpoint has initiated (pushed ones): they count
+                // toward the peer's limit, so a peer within the advertised limit is never refused because of them.
                 // RFC 9113, section 5.1.2: a stream over the advertised limit is a stream error, not a connection error.
                 // The caller still has to decode the stream's header block to keep the HPACK context in sync.
                 // The stream ID is used up, so frames still arriving for it are handled as for a closed stream.
@@ -1242,6 +1257,139 @@ public class Http2Session {
             if (!stream.isClosing && !stream.isDeregistered) {
                 stream.isClosing = true;
                 closingStreamsCount++;
+                if (!stream.isLocallyInitiatedStream()) {
+                    activePeerStreamsCount--;
+                }
+            }
+        }
+    }
+
+    /**
+     * Makes sure that no request of this connection, which hasn't been passed to the handler yet, is going to be: drops
+     * the requests waiting for their turn, and marks the requests of all the streams cancelled. The requests being
+     * processed already are left to finish.
+     */
+    void abandonRequests() {
+        final List<Http2Stream> streams;
+        synchronized (sessionLock) {
+            for (final Http2Stream stream : deferredRequests) {
+                stream.deferredContent = null;
+            }
+            deferredRequests.clear();
+            streams = new ArrayList<>(streamsMap.values());
+        }
+        for (final Http2Stream stream : streams) {
+            stream.markCancelled();
+        }
+    }
+
+    /**
+     * Called before a request is passed to the processing chain (server side). A connection may have no more than
+     * {@link #getLocalMaxConcurrentStreams()} requests in progress: a request counts from the moment it is passed to the
+     * chain until its processing is finished (see {@link #finishProcessing(Http2Stream)}), even if its stream is reset in
+     * the meantime. Otherwise a peer could open a stream and reset it right away, over and over (HTTP/2 Rapid Reset,
+     * CVE-2023-44487), and make the server process an unlimited number of requests while it never has more than a few
+     * streams open.
+     * <p>
+     * A request over the limit isn't refused but waits until another one finishes: the peer considers a reset stream
+     * closed, so a well-behaved client (e.g. a browser cancelling requests when the user navigates away) may open new
+     * streams in its place right away, and is not to be punished for it. The number of waiting requests is bounded by
+     * the limit as well, they are requests of open streams. A waiting request is dropped if its stream is reset (see
+     * {@link #onStreamClosedAbruptly(Http2Stream)}).
+     * <p>
+     * Pushed requests count too: the peer may decline a pushed stream for free, which frees its slot right away, so they
+     * would not be bounded otherwise.
+     *
+     * @return {@code true} if the request may be passed to the processing chain now, or {@code false} if it has been
+     * put aside, to be passed by {@link Http2BaseFilter#dispatchDeferred} later
+     */
+    boolean startProcessing(final Http2Stream stream, final HttpContent content) {
+        if (!isServer || !http2Configuration.isHoldSlotUntilProcessingComplete()) {
+            return true;
+        }
+        synchronized (sessionLock) {
+            if (requestsInProgress < getLocalMaxConcurrentStreams() && deferredRequests.isEmpty()) {
+                stream.isInProgress = true;
+                requestsInProgress++;
+                return true;
+            }
+
+            content.getHttpHeader().getProcessingState().setDeferred(true);
+            stream.deferredContent = content;
+            deferredRequests.add(stream);
+            return false;
+        }
+    }
+
+    /**
+     * Called once the processing of the request of the stream has finished (the response has been completed, or the
+     * request has been recycled), see {@link #startProcessing(Http2Stream, HttpContent)}. It may be called any number of
+     * times and from any thread, the request stops counting once. Passes the requests, which have been waiting for it, to
+     * the processing chain.
+     * <p>
+     * If the service code is still working on the request, the request goes on counting until it returns: a suspended
+     * request may be completed by another thread at any time, which doesn't stop the work.
+     */
+    void finishProcessing(final Http2Stream stream) {
+        List<Http2Stream> toDispatch = null;
+        List<HttpContent> contents = null;
+        synchronized (sessionLock) {
+            if (!stream.isInProgress) {
+                return;
+            }
+            if (stream.runningServices > 0) {
+                stream.isFinishPending = true;
+                return;
+            }
+            stream.isInProgress = false;
+            requestsInProgress--;
+
+            while (requestsInProgress < getLocalMaxConcurrentStreams() && !deferredRequests.isEmpty()) {
+                final Http2Stream next = deferredRequests.poll();
+                next.isInProgress = true;
+                requestsInProgress++;
+                if (toDispatch == null) {
+                    toDispatch = new ArrayList<>(2);
+                    contents = new ArrayList<>(2);
+                }
+                toDispatch.add(next);
+                contents.add(next.deferredContent);
+                next.deferredContent = null;
+            }
+        }
+
+        if (toDispatch != null) {
+            for (int i = 0; i < toDispatch.size(); i++) {
+                handlerFilter.dispatchDeferred(this, toDispatch.get(i), contents.get(i));
+            }
+        }
+    }
+
+    /**
+     * Called when the stream has been closed, and when the server has stopped working on its request: the processing chain
+     * is done with it, or the service code has returned (it may have left the request suspended). Once both have happened,
+     * in either order, the request stops counting, even if its response is never completed nor the request recycled, e.g.
+     * because a filter has answered the request on its own, or because nobody resumes a request whose stream has been
+     * reset. A request still waiting for a thread keeps counting.
+     */
+    void finishProcessingIfAbandoned(final Http2Stream stream) {
+        synchronized (sessionLock) {
+            if (!stream.isWorkDone || !stream.isDeregistered && !stream.isCancelled()) {
+                return;
+            }
+        }
+        finishProcessing(stream);
+    }
+
+    /**
+     * Called when a stream is reset, or closed along with the connection. If its request is waiting to be processed, it
+     * is dropped: nobody is going to read the response. A request which is already being processed keeps counting until
+     * its processing finishes.
+     */
+    void onStreamClosedAbruptly(final Http2Stream stream) {
+        synchronized (sessionLock) {
+            if (deferredRequests.remove(stream)) {
+                stream.deferredContent = null;
             }
         }
     }
@@ -1257,6 +1405,8 @@ public class Http2Session {
             if (stream.isClosing) {
                 stream.isClosing = false;
                 closingStreamsCount--;
+            } else if (!stream.isDeregistered && !stream.isLocallyInitiatedStream()) {
+                activePeerStreamsCount--;
             }
             stream.isDeregistered = true;
             // If we're in GOAWAY state and there are no streams left - close this session
@@ -1266,7 +1416,8 @@ public class Http2Session {
                     checkCount = 0;
                     for (final Iterator<Map.Entry<Integer, Http2Stream>> streamIds = streamsMap.entrySet().iterator(); streamIds.hasNext(); ) {
                         final Map.Entry<Integer, Http2Stream> entry = streamIds.next();
-                        if (entry.getValue().isClosed()) {
+                        // a reset still has to reach a closed stream whose handler is waiting to send the end of the response
+                        if (entry.getValue().isClosed() && !entry.getValue().isInProgress) {
                             streamIds.remove();
                         }
                     }
@@ -1281,6 +1432,9 @@ public class Http2Session {
                 terminate(ErrorCode.NO_ERROR, "Session closed");
             }
         }
+
+        // last: it may pass a waiting request to the processing chain
+        finishProcessingIfAbandoned(stream);
     }
 
     private boolean isClosed() {
@@ -1313,6 +1467,63 @@ public class Http2Session {
         httpContext.attach(upstreamContext);
 
         sendMessageUpstream(stream, message, upstreamContext);
+    }
+
+    /**
+     * Passes the request of a stream, which has been counted by {@link #startProcessing(Http2Stream, HttpContent)}, to
+     * the processing chain (server side).
+     * <p>
+     * The processing of a request normally finishes with the response being completed, or the request being recycled.
+     * Neither may ever happen if a filter answers the request on its own or fails, or if the stream of a suspended request
+     * is reset, see {@link #finishProcessingIfAbandoned(Http2Stream)}. Work done elsewhere, e.g. by the application's own
+     * threads for a suspended request, can't be seen here, and isn't counted once the stream is closed.
+     */
+    void sendRequestUpstream(final Http2Stream stream, final HttpContent content) {
+        final FilterChainContext upstreamContext = http2StreamChain.obtainFilterChainContext(connection, stream);
+
+        final HttpContext httpContext = content.getHttpHeader().getProcessingState().getHttpContext();
+        httpContext.attach(upstreamContext);
+
+        upstreamContext.addCompletionListener(new FilterChainContext.CompletionListener() {
+            @Override
+            public void onComplete(final FilterChainContext context) {
+                onWorkDone(stream);
+            }
+        });
+
+        if (isServer) {
+            content.getHttpHeader().getProcessingState().setServiceListener(new ProcessingState.ServiceListener() {
+                @Override
+                public void onServiceStart() {
+                    synchronized (sessionLock) {
+                        stream.runningServices++;
+                    }
+                }
+
+                @Override
+                public void onServiceEnd() {
+                    final boolean isFinishPending;
+                    synchronized (sessionLock) {
+                        stream.runningServices--;
+                        isFinishPending = stream.isFinishPending;
+                    }
+                    if (isFinishPending) {
+                        finishProcessing(stream);
+                    } else {
+                        onWorkDone(stream);
+                    }
+                }
+            });
+        }
+
+        sendMessageUpstream(stream, content, upstreamContext);
+    }
+
+    private void onWorkDone(final Http2Stream stream) {
+        synchronized (sessionLock) {
+            stream.isWorkDone = true;
+        }
+        finishProcessingIfAbandoned(stream);
     }
 
     private void sendMessageUpstream(final Http2Stream stream, final HttpPacket message, final FilterChainContext upstreamContext) {
@@ -1414,6 +1625,9 @@ public class Http2Session {
 
         streamsMap.put(streamId, stream);
         incStreamCount();
+        if (!isLocallyInitiatedStream(streamId)) {
+            activePeerStreamsCount++;
+        }
     }
 
     private void registerUpgradeStream(final Http2Stream stream) throws Http2StreamException {
@@ -1467,6 +1681,11 @@ public class Http2Session {
             for (final Http2Stream stream : streams) {
                 stream.closedRemotely(cause);
             }
+
+            // Fail the frames still waiting for the connection window or the connection: they can't be sent any more, and nobody
+            // else does so if it is the peer who has closed the connection. A handler would go on waiting for them, and a
+            // graceful shutdown would wait for the request. Not under the session lock, as completion handlers are called.
+            outputSink.close();
         }
     }
 }
