@@ -19,7 +19,9 @@ package org.glassfish.grizzly.http2;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -175,6 +177,13 @@ public abstract class Http2BaseFilter extends HttpBaseFilter {
                             // Resets caused by the peer's frames count toward the reset budget, like the peer's own resets.
                             http2Session.onPeerCausedReset();
                         }
+                        // The peer considers the stream closed as soon as it gets the RST_STREAM, so it has to be closed here as
+                        // well: it would keep its slot of the concurrent streams limit otherwise, and its request, if it is
+                        // still waiting, would be processed for nobody. There is no stream if it has been refused.
+                        final Http2Stream stream = http2Session.getStream(streamId);
+                        if (stream != null) {
+                            stream.resetLocally();
+                        }
                         sendRstStream(ctx, http2Session, streamId, e.getErrorCode());
                     }
                 }
@@ -194,6 +203,9 @@ public abstract class Http2BaseFilter extends HttpBaseFilter {
             if (LOGGER.isLoggable(Level.FINE)) {
                 LOGGER.log(Level.FINE, "Http2SessionException occurred on connection=" + ctx.getConnection() + " during Http2Frame processing", e);
             }
+            // Before the GOAWAY: the connection is closed only once the GOAWAY has been written, which takes as long as the
+            // peer wants it to, and requests finishing in the meantime would pass the waiting ones to the handler.
+            http2Session.abandonRequests();
             http2Session.terminate(e.getErrorCode(), e.getMessage());
         } catch (IOException e) {
             if (LOGGER.isLoggable(Level.FINE)) {
@@ -859,26 +871,70 @@ public abstract class Http2BaseFilter extends HttpBaseFilter {
         final HttpContext httpContext = HttpContext.newInstance(stream, stream, stream, request);
         request.getProcessingState().setHttpContext(httpContext);
 
-        if (threadPool == null) {
-            // mark this thread as a service to let filters upstream know, that
-            // it must not be blocked, because otherwise entire HTTP2 connection
-            // can stall. The previous value is restored afterwards: a selector thread that is
-            // already marked as a service thread has to stay one.
-            final boolean wasService = Threads.isService();
-            Threads.setService(true);
-            try {
-                http2Session.sendMessageUpstream(stream, content);
-            } finally {
-                Threads.setService(wasService);
-            }
-        } else {
-            threadPool.execute(new Runnable() {
-                @Override
-                public void run() {
-                    http2Session.sendMessageUpstream(stream, content);
-                }
-            });
+        if (!http2Session.startProcessing(stream, content)) {
+            // The connection has as many requests in progress as it may have, this one waits for one of them to finish.
+            return;
         }
+
+        if (threadPool == null) {
+            dispatchOnCurrentThread(http2Session, stream, content);
+        } else {
+            threadPool.execute(dispatchTask(http2Session, stream, content));
+        }
+    }
+
+    /**
+     * Passes a request, which has been waiting for another one to finish (see {@link Http2Session#startProcessing}), to
+     * the processing chain. It is called from whichever thread has finished the other request, typically a worker thread
+     * in the middle of completing a response, so the request is handed over to another thread if there is a thread pool
+     * to hand it to: the configured HTTP/2 one, or else the transport's worker pool.
+     */
+    void dispatchDeferred(final Http2Session http2Session, final Http2Stream stream, final HttpContent content) {
+        final Executor executor = threadPool != null ? threadPool : http2Session.getConnection().getTransport().getWorkerThreadPool();
+        if (executor != null) {
+            try {
+                executor.execute(dispatchTask(http2Session, stream, content));
+                return;
+            } catch (RejectedExecutionException e) {
+                LOGGER.log(Level.FINE, "The thread pool rejected a deferred HTTP/2 request, processing it on the current thread", e);
+            }
+        }
+        dispatchOnCurrentThread(http2Session, stream, content);
+    }
+
+    private static void dispatchOnCurrentThread(final Http2Session http2Session, final Http2Stream stream, final HttpContent content) {
+        if (stream.getRequest().getProcessingState().isCancelled()) {
+            // a deferred request, the stream of which has been reset by now
+            stream.getRequest().recycle();
+            return;
+        }
+
+        // mark this thread as a service to let filters upstream know, that
+        // it must not be blocked, because otherwise entire HTTP2 connection
+        // can stall. The previous value is restored afterwards: a selector thread that is
+        // already marked as a service thread has to stay one.
+        final boolean wasService = Threads.isService();
+        Threads.setService(true);
+        try {
+            http2Session.sendRequestUpstream(stream, content);
+        } finally {
+            Threads.setService(wasService);
+        }
+    }
+
+    static Runnable dispatchTask(final Http2Session http2Session, final Http2Stream stream, final HttpContent content) {
+        return new Runnable() {
+            @Override
+            public void run() {
+                if (stream.getRequest().getProcessingState().isCancelled()) {
+                    // The stream has been reset while the request was waiting for a thread. Don't do the work, recycling the
+                    // request ends its processing, so it stops counting toward the requests in progress.
+                    stream.getRequest().recycle();
+                    return;
+                }
+                http2Session.sendRequestUpstream(stream, content);
+            }
+        };
     }
 
     void prepareIncomingRequest(final Http2Stream stream, final Http2Request request) {

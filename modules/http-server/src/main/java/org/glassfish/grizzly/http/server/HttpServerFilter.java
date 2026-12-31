@@ -205,7 +205,9 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
                 try {
                     ctx.setMessage(handlerResponse);
 
-                    if (shuttingDown.get()) { // if we're in the shutting down phase - serve shutdown page and exit
+                    if (shuttingDown.get() && !request.getProcessingState().isDeferred()) {
+                        // if we're in the shutting down phase - serve shutdown page and exit, unless the request had been
+                        // accepted before and only had to wait
                         handlerResponse.getResponse().getProcessingState().setError(true);
                         HtmlHelper.setErrorAndSendErrorPage(handlerRequest, handlerResponse, config.getDefaultErrorPageGenerator(), 503,
                                 HttpStatus.SERVICE_UNAVAILABLE_503.getReasonPhrase(), "The server is being shutting down...", null);
@@ -458,7 +460,15 @@ public class HttpServerFilter extends BaseFilter implements MonitoringAware<Http
         response.finish();
         request.onAfterService();
 
-        HttpServerProbeNotifier.notifyRequestComplete(this, connection, response);
+        if (request.isSkipped) {
+            // It has not been served: it must not be reported (e.g. in the access log) as a completed one with the default
+            // status. It was suspended while it waited for a thread, and probes counting the suspended requests expect a
+            // cancelled one to be among them.
+            HttpServerProbeNotifier.notifyRequestSuspend(this, connection, request);
+            HttpServerProbeNotifier.notifyRequestCancel(this, connection, request);
+        } else {
+            HttpServerProbeNotifier.notifyRequestComplete(this, connection, response);
+        }
 
         final HttpRequestPacket httpRequest = request.getRequest();
         final boolean isBroken = httpRequest.isContentBroken();

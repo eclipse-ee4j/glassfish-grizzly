@@ -127,6 +127,10 @@ public class Http2SessionOutputSink {
         outputQueue.notifyWritePossible(writeHandler, MAX_OUTPUT_QUEUE_SIZE);
     }
 
+    void forgetCanWrite(final WriteHandler writeHandler) {
+        outputQueue.forgetWritePossible(writeHandler);
+    }
+
     protected void onPeerWindowUpdate(final int delta) throws Http2SessionException {
         final int currentWindow = availConnectionWindowSize.get();
         if (delta > 0 && currentWindow > 0 && currentWindow + delta < 0) {

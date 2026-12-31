@@ -55,6 +55,7 @@ public class Http2Configuration {
     private volatile boolean disableCipherCheck;
     private volatile boolean priorKnowledge;
     private volatile boolean pushEnabled;
+    private volatile boolean holdSlotUntilProcessingComplete;
     private final ExecutorService executorService;
     private final ThreadPoolConfig threadPoolConfig;
 
@@ -78,6 +79,7 @@ public class Http2Configuration {
         maxControlFrameBurst = builder.maxControlFrameBurst;
         maxControlFramesPerSecond = builder.maxControlFramesPerSecond;
         maxContinuationFrames = builder.maxContinuationFrames;
+        holdSlotUntilProcessingComplete = builder.holdSlotUntilProcessingComplete;
     }
 
     // --------------------------------------------------------- Public Methods
@@ -90,14 +92,24 @@ public class Http2Configuration {
     }
 
     /**
-     * @return the default maximum number of concurrent streams allowed for one session. Negative value means "unlimited".
+     * @return the default maximum number of concurrent streams allowed for one session, -1 (the default) for
+     * {@link Http2Session#getDefaultMaxConcurrentStreams() the default of 100}.
+     *
+     * @see #setMaxConcurrentStreams(int)
      */
     public int getMaxConcurrentStreams() {
         return maxConcurrentStreams;
     }
 
     /**
-     * Sets the default maximum number of concurrent streams allowed for one session. Negative value means "unlimited".
+     * Sets the default maximum number of concurrent streams allowed for one session. -1, the default, stands for
+     * {@link Http2Session#getDefaultMaxConcurrentStreams() the default of 100}: the number of streams can't be unlimited.
+     * <p>
+     * The limit applies to the requests being processed by the server as well, not just to the streams which are open: a
+     * request whose stream the client has reset keeps counting until the server has finished processing it, and a request
+     * over the limit waits for another one to finish, see {@link #setHoldSlotUntilProcessingComplete(boolean)}. So the
+     * number of requests the handlers of a connection are working on never exceeds this value, however fast the client
+     * resets streams. Work an application does on threads of its own for a suspended request is not covered.
      */
     public void setMaxConcurrentStreams(final int maxConcurrentStreams) {
         this.maxConcurrentStreams = maxConcurrentStreams;
@@ -261,8 +273,9 @@ public class Http2Configuration {
      * received from the client counts, except the first one of a stream the server has pushed, which declines the push,
      * and so does every stream the
      * server resets because of a stream error in the client's frames. A reset stream frees its slot of
-     * {@link #getMaxConcurrentStreams()} right away, while its request may still be in progress, so that limit alone does
-     * not bound the requests a connection may start and abandon over time; this budget does. Once the budget is used up,
+     * {@link #getMaxConcurrentStreams()} right away. The requests in progress are bounded nevertheless (see
+     * {@link #setHoldSlotUntilProcessingComplete(boolean)}), but not the number of requests a connection may start and
+     * abandon over time; this budget does that. Once the budget is used up,
      * the server ends the connection with {@code GOAWAY(ENHANCE_YOUR_CALM)}.
      * <p>
      * A {@code RST_STREAM} the server sends in answer to a frame on a stream that is closed already, e.g. DATA a client
@@ -382,6 +395,36 @@ public class Http2Configuration {
         return executorService;
     }
 
+    /**
+     * @return {@code true} (the default) if the number of requests a connection has in progress is bounded by
+     * {@link #getMaxConcurrentStreams()}, including the requests whose stream has been reset.
+     *
+     * @see #setHoldSlotUntilProcessingComplete(boolean)
+     */
+    public boolean isHoldSlotUntilProcessingComplete() {
+        return holdSlotUntilProcessingComplete;
+    }
+
+    /**
+     * Sets whether the number of requests a connection has in progress is bounded by {@link #getMaxConcurrentStreams()}.
+     * A request is in progress from the moment it is passed to the processing chain until the processing is complete
+     * (the response has been completed, or the request has been recycled), even if the client resets its stream in the
+     * meantime. A request which arrives when the connection has as many requests in progress as it may have waits until
+     * one of them finishes; it is dropped if its stream is reset while it waits. It isn't refused: the client considers a
+     * reset stream closed, so a well-behaved client may open a new stream in its place right away.
+     * <p>
+     * This is the fix for the HTTP/2 Rapid Reset attack (CVE-2023-44487): a client which opens streams and resets them
+     * right away would otherwise keep the number of open streams low, while making the server process an unlimited
+     * number of requests. A suspended request counts for as long as it is suspended, or until its stream is reset, but in
+     * any case until the handler's {@code service()} method has returned. Work the application goes on doing on threads of
+     * its own for a suspended request, whose stream has been reset, is not counted.
+     * <p>
+     * Only switch it off if the number of requests in progress is bounded some other way. The default is {@code true}.
+     */
+    public void setHoldSlotUntilProcessingComplete(final boolean holdSlotUntilProcessingComplete) {
+        this.holdSlotUntilProcessingComplete = holdSlotUntilProcessingComplete;
+    }
+
     // --------------------------------------------------------- Nested Classes
 
     public static final class Http2ConfigurationBuilder {
@@ -400,6 +443,7 @@ public class Http2Configuration {
         private int maxControlFrameBurst = DEFAULT_MAX_CONTROL_FRAME_BURST;
         private int maxControlFramesPerSecond = DEFAULT_MAX_CONTROL_FRAMES_PER_SECOND;
         private int maxContinuationFrames = DEFAULT_MAX_CONTINUATION_FRAMES;
+        private boolean holdSlotUntilProcessingComplete = true;
         private ThreadPoolConfig threadPoolConfig;
         private ExecutorService executorService;
 
@@ -542,6 +586,14 @@ public class Http2Configuration {
          */
         public Http2ConfigurationBuilder maxContinuationFrames(final int val) {
             maxContinuationFrames = val;
+            return this;
+        }
+
+        /**
+         * @see #setHoldSlotUntilProcessingComplete(boolean)
+         */
+        public Http2ConfigurationBuilder holdSlotUntilProcessingComplete(final boolean val) {
+            holdSlotUntilProcessingComplete = val;
             return this;
         }
 
