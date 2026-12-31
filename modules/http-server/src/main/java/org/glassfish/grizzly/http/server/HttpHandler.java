@@ -207,6 +207,7 @@ public abstract class HttpHandler {
                             // response is finished without service() being called. The stream may still be open if the whole connection is
                             // being ended: close it first, or the client would get an empty response with status 200.
                             LOGGER.log(Level.FINE, "The request has been cancelled before it was processed, skipping service()");
+                            request.isSkipped = true;
                             request.getRequest().getProcessingState().getHttpContext().getCloseable()
                                     .closeWithReason(new IOException("The request has been cancelled before it was processed"));
                             return;

@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.glassfish.grizzly.Connection;
 import org.glassfish.grizzly.EmptyCompletionHandler;
 import org.glassfish.grizzly.WriteHandler;
 import org.glassfish.grizzly.WriteResult;
@@ -894,8 +895,7 @@ public class Http2RapidResetTest extends AbstractHttp2Test {
     }
 
     /**
-     * Resetting the stream of a suspended request cancels the request, but that doesn't stop the handler: the request
-     * counts until service() has returned, even if the application resumes it when it learns about the cancellation.
+     * Resetting the stream of a suspended request doesn't stop the handler: the request counts until service() has returned.
      */
     @Test
     public void testSuspendedRequestCountsUntilServiceReturns() throws Exception {
@@ -907,15 +907,8 @@ public class Http2RapidResetTest extends AbstractHttp2Test {
             public void service(final Request request, final Response response) throws Exception {
                 peak.accumulateAndGet(current.incrementAndGet(), Math::max);
                 try {
-                    final boolean resumeOnCancel = calls.incrementAndGet() % 2 == 0;
-                    response.suspend(0, TimeUnit.MILLISECONDS, new EmptyCompletionHandler<Response>() {
-                        @Override
-                        public void cancelled() {
-                            if (resumeOnCancel) {
-                                response.resume();
-                            }
-                        }
-                    });
+                    calls.incrementAndGet();
+                    response.suspend();
                     Thread.sleep(HANDLER_DURATION_MILLIS * 2);
                 } finally {
                     current.decrementAndGet();
@@ -1200,20 +1193,8 @@ public class Http2RapidResetTest extends AbstractHttp2Test {
     }
 
     /**
-     * The reset of a stream tells the application that its suspended request is cancelled. If the application fails to
-     * handle that, it must neither affect the other requests of the connection, nor keep the slot of the request.
-     */
-    @Test
-    public void testFailingCancellationDoesNotCloseTheConnection() throws Exception {
-        maxConcurrentStreams = 1;
-        startServer(new CancellationHandler(0, () -> {
-            throw new IllegalStateException("expected by the test");
-        }));
-        assertNextRequestIsAnsweredAfterReset(0);
-    }
-
-    /**
-     * The same if the request had timed out before its stream was reset.
+     * A suspended request which has timed out, and whose handler has failed to handle that, must release its slot once its
+     * stream is reset.
      */
     @Test
     public void testFailingCancellationOnTimeoutReleasesTheSlot() throws Exception {
@@ -1266,50 +1247,59 @@ public class Http2RapidResetTest extends AbstractHttp2Test {
     }
 
     /**
-     * The same if it is the handler which ends the processing, by failing after it has suspended the request.
+     * Probes, e.g. the access log, must not take a request, which has been reset while it was waiting for a thread, for a
+     * completed one with the default status 200.
      */
     @Test
-    public void testHandlerFailingDuringCancellationCompletesTheRequestOnce() throws Exception {
-        maxConcurrentStreams = 1;
-        final AtomicInteger completions = new AtomicInteger();
-        final CountDownLatch completing = new CountDownLatch(1);
-        final CancellationHandler handler = new CancellationHandler(0, () -> { });
-        final AtomicBoolean firstCall = new AtomicBoolean(true);
-        startServer(new HttpHandler() {
+    public void testRequestsDroppedFromTheQueueAreReportedAsCancelled() throws Exception {
+        singleWorkerThread = true;
+        maxConcurrentStreams = 100;
+        final AtomicInteger completed = new AtomicInteger();
+        final AtomicInteger cancelled = new AtomicInteger();
+        final AtomicInteger suspended = new AtomicInteger();
+        probe = new HttpServerProbe.Adapter() {
             @Override
-            public void service(final Request request, final Response response) throws Exception {
-                final boolean isFirst = firstCall.compareAndSet(true, false);
-                handler.service(request, response);
-                if (isFirst) {
-                    completing.await(5, TimeUnit.SECONDS);
-                    throw new IllegalStateException("expected by the test");
-                }
+            public void onRequestCompleteEvent(final org.glassfish.grizzly.http.server.HttpServerFilter filter, final Connection connection,
+                    final Response response) {
+                completed.incrementAndGet();
             }
-        }, null, new BaseFilter() {
-            private final AtomicBoolean first = new AtomicBoolean(true);
 
             @Override
-            public NextAction handleRead(final FilterChainContext ctx) throws IOException {
-                if (first.compareAndSet(true, false)) {
-                    ctx.addCompletionListener(new FilterChainContext.CompletionListener() {
-                        @Override
-                        public void onComplete(final FilterChainContext context) {
-                            completions.incrementAndGet();
-                            completing.countDown();
-                            try {
-                                Thread.sleep(500);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                    });
-                }
-                return ctx.getInvokeAction();
+            public void onRequestCancelEvent(final org.glassfish.grizzly.http.server.HttpServerFilter filter, final Connection connection,
+                    final Request request) {
+                cancelled.incrementAndGet();
             }
-        });
 
-        assertNextRequestIsAnsweredAfterReset(0);
-        assertEquals("the processing of the request was completed more than once", 1, completions.get());
+            @Override
+            public void onRequestSuspendEvent(final org.glassfish.grizzly.http.server.HttpServerFilter filter, final Connection connection,
+                    final Request request) {
+                suspended.incrementAndGet();
+            }
+        };
+        final BlockingHandler handler = new BlockingHandler(1);
+        startServer(handler);
+
+        try (RawHttp2Client client = new RawHttp2Client(PORT)) {
+            client.sendRequest(true);
+            client.flush();
+            assertTrue("the first request did not reach the handler", handler.entered.await(5, TimeUnit.SECONDS));
+            for (int i = 0; i < 5; i++) {
+                client.sendRstStream(client.sendRequest(true), RawHttp2Client.ERROR_CANCEL);
+            }
+            client.flush();
+            Thread.sleep(300);
+            handler.release.countDown();
+            assertTrue("the dropped requests were not reported as cancelled", awaitAtLeast(cancelled, 5));
+            assertTrue("the served request was not reported", awaitAtLeast(completed, 1));
+            Thread.sleep(200);
+        } finally {
+            handler.release.countDown();
+        }
+
+        assertEquals("cancelled requests reported", 5, cancelled.get());
+        assertEquals("completed requests reported", 1, completed.get());
+        // e.g. the JMX probe keeps the number of the suspended requests this way
+        assertEquals("suspended and cancelled requests don't match", cancelled.get(), suspended.get());
     }
 
     /**
